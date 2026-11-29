@@ -98,7 +98,10 @@ An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it)
 | `--gpu_backend=vulkan` | Vulkan renderer when the SDK has both (SDK fix; default `any` = D3D12 first) |
 | `--texture_partial_array_reload=false` | Disable partial reloads of array/3D textures (SDK fix, on by default) |
 
-Diagnostics (off by default): `--d3d12_gpu_profile` (GPU time per category),
+Diagnostics (off by default): `--ssx_d3d_trace` (traces guest D3D9 API calls,
+histograms, shader blob counts, and dead-path checks, overwriting
+`ssx_d3d_trace.txt` next to the exe every 10 s and at exit),
+`--d3d12_gpu_profile` (GPU time per category),
 `--d3d12_log_texture_loads`, `--d3d12_diagnose_invalid_command_lists`,
 `--log_wait_stats`, `--log_resolves`, `--dump_shaders=<dir>` (also SPIR-V on
 Vulkan). With RenderDoc's Vulkan layer enabled, `--renderdoc_capture_swap=N`
@@ -113,6 +116,7 @@ to the exe.
 | `ssx_functions.toml` | Hand-fixed function boundaries |
 | `ssx_datarefs.toml` | Function entry points found from data and `lis`/`addi` references |
 | `src/overrides.cpp` | Guest hooks: `mfvscr` stub, frame-rate unlock (render loop interval, present interval), FPS counter |
+| `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
 | `src/fps_overlay.h` | ImGui FPS overlay (external overlays can't hook the runtime's swap chain) |
 | `src/crash_handler.cpp` | Crash reporting to `ssx_crash.txt` |
 | `tools/` | XEX image dumper and the scripts that build `ssx_datarefs.toml` |

@@ -16,3 +16,6 @@
 
 # Logs
 *.log
+
+# Local research notes (contain local paths)
+/research/

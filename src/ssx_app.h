@@ -9,6 +9,7 @@
 #include <rex/cvar.h>
 #include <rex/rex_app.h>
 
+#include "d3d_trace.h"
 #include "fps_overlay.h"
 
 REXCVAR_DECLARE(bool, ssx_show_fps);
@@ -23,12 +24,17 @@ class SsxApp : public rex::ReXApp {
         PPCImageConfig));
   }
 
+  void OnPostSetup() override { ssx::D3dTraceInit(); }
+
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
     if (REXCVAR_GET(ssx_show_fps)) {
       fps_overlay_ = std::make_unique<FpsOverlay>(drawer);
     }
   }
-  void OnShutdown() override { fps_overlay_.reset(); }
+  void OnShutdown() override {
+    ssx::D3dTraceShutdown();
+    fps_overlay_.reset();
+  }
 
  private:
   std::unique_ptr<FpsOverlay> fps_overlay_;

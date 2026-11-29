@@ -7,6 +7,7 @@
 #include <rex/hook.h>
 #include <rex/logging.h>
 
+#include "d3d_trace.h"
 #include "frame_stats.h"
 
 REXCVAR_DEFINE_BOOL(ssx_show_fps, true, "SSX",
@@ -38,6 +39,7 @@ REX_HOOK_RAW(sub_8233D770) {
   static double max_frame_ms = 0;
 
   __imp__sub_8233D770(ctx, base);
+  ssx::D3dTraceOnPresent();
 
   auto now = clock::now();
   max_frame_ms = std::max(max_frame_ms,
