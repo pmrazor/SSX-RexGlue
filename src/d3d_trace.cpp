@@ -306,36 +306,23 @@ uint64_t HashGuestBytes(uint8_t* base, uint32_t guest_addr, uint32_t size) noexc
 // API Registry (X-Macro Tables)
 // ============================================================================
 
-// Standard D3D9 APIs with simple call-count tracking (total, frames, max/frame).
-// Hooked directly via macro; custom-decoded APIs are listed separately below.
-#define SSX_D3D_SIMPLE_APIS(X)                                        \
+// Standard D3D9 APIs with simple call-count tracking hooked directly here in d3d_trace.cpp
+// (M0-shared simple APIs live in SSX_D3D_SHARED_SIMPLE_APIS in d3d_trace.h and are hooked
+// in src/native_renderer/d3d_hooks.cpp).
+#define SSX_D3D_TRACE_ONLY_SIMPLE_APIS(X)                             \
   /* Lifecycle (Direct3D_CreateDevice is custom to also sync cvar) */ \
   X(82336330, "Lifecycle", "Device_AddRef")                           \
   X(82336358, "Lifecycle", "Device_Release")                          \
   X(823363E0, "Lifecycle", "AcquireThreadOwnership")                  \
   X(82336420, "Lifecycle", "ReleaseThreadOwnership")                  \
   X(823364C8, "Lifecycle", "D3DDevice_UnsetAll")                      \
-  X(8233D768, "Lifecycle", "SyncToPresentationInterval")              \
   X(8234CB08, "Lifecycle", "PersistDisplay")                          \
-  /* Sync / Fences */                                                 \
-  X(8232C158, "Sync/Fences", "BlockUntilIdle")                        \
-  X(8232C1D8, "Sync/Fences", "InsertFence")                           \
-  X(8232C210, "Sync/Fences", "GetCurrentFence")                       \
-  X(8232C258, "Sync/Fences", "BlockOnFence")                          \
-  X(8232C2C0, "Sync/Fences", "IsFencePending")                        \
-  X(8232C350, "Sync/Fences", "Resource_BlockUntilNotBusy")            \
-  X(8232C3B8, "Sync/Fences", "Resource_IsBusy")                       \
-  X(82336430, "Sync/Fences", "FlushHiZStencil")                       \
-  X(823365E0, "Sync/Fences", "BlockOnAsyncResources")                 \
-  X(82336940, "Sync/Fences", "SignalAsyncResources")                  \
-  /* RT / DS / Viewport / Scissor / Clear */                          \
+  /* RT / DS / Viewport / Scissor */                                  \
   X(82323250, "RT/DS/Clear/Resolve", "SetDepthStencilSurface")        \
   X(82322A58, "RT/DS/Clear/Resolve", "SetScissorRect")                \
   X(82322B50, "RT/DS/Clear/Resolve", "GetScissorRect")                \
   X(82322B78, "RT/DS/Clear/Resolve", "SetViewport")                   \
   X(82322BF8, "RT/DS/Clear/Resolve", "GetViewport")                   \
-  X(823347A0, "RT/DS/Clear/Resolve", "Clear")                         \
-  X(82334860, "RT/DS/Clear/Resolve", "ClearF")                        \
   /* Shaders & Input (CreateVS/PS & D3DXCompileShader are custom) */  \
   X(8232DA98, "Shaders/Input", "SetVertexShader")                     \
   X(8232D6B8, "Shaders/Input", "SetPixelShader")                      \
@@ -345,16 +332,11 @@ uint64_t HashGuestBytes(uint8_t* base, uint32_t guest_addr, uint32_t size) noexc
   X(82322D68, "Shaders/Input", "GetStreamSource")                     \
   X(82322DF0, "Shaders/Input", "SetIndices")                          \
   X(82322E80, "Shaders/Input", "GetIndices")                          \
-  X(8232DEB0, "Shaders/Input", "SetShaderGPRAllocation")              \
   /* Constants */                                                     \
-  X(8232D170, "Constants", "SetVertexShaderConstantF")                \
-  X(8232D248, "Constants", "SetPixelShaderConstantF")                 \
   X(8232D320, "Constants", "SetVertexShaderConstantB")                \
   X(8232D380, "Constants", "SetPixelShaderConstantB")                 \
   X(8232D3E0, "Constants", "SetVertexShaderConstantI")                \
   X(8232D438, "Constants", "SetPixelShaderConstantI")                 \
-  X(8234C9F8, "Constants", "GpuBeginShaderConstantF")                 \
-  X(8234CA88, "Constants", "GpuLoadShaderConstantF")                  \
   /* Textures / Resources (CreateTexture & CreateRT_DS are custom) */ \
   X(823289B8, "Textures/Resources", "SetTexture")                     \
   X(82329450, "Textures/Resources", "D3DResource_AddRef")             \
@@ -363,21 +345,11 @@ uint64_t HashGuestBytes(uint8_t* base, uint32_t guest_addr, uint32_t size) noexc
   X(82329768, "Textures/Resources", "VB_Lock_82329768")               \
   X(823297B8, "Textures/Resources", "VB_Unlock")                      \
   X(823298A8, "Textures/Resources", "IB_Lock")                        \
-  X(823298F0, "Textures/Resources", "IB_Unlock")                      \
-  /* StateBlocks */                                                   \
-  X(823503B0, "StateBlocks", "StateBlock_Create")                     \
-  X(82350428, "StateBlocks", "StateBlock_AddRef")                     \
-  X(82350450, "StateBlocks", "StateBlock_Release")                    \
-  X(823504C0, "StateBlocks", "StateBlock_Capture")                    \
-  X(82350508, "StateBlocks", "StateBlock_Apply")                      \
-  /* Tiling / ZPass (BeginTiling & EndTiling are custom) */           \
-  X(823439F0, "Tiling/ZPass", "SetPredication")                       \
-  X(823443B0, "Tiling/ZPass", "BeginZPass")                           \
-  X(82344648, "Tiling/ZPass", "EndZPass")                             \
-  /* Queries (CreateQuery is custom) */                               \
-  X(82324058, "Queries", "Query_Release")                             \
-  X(823242B8, "Queries", "Query_Issue")                               \
-  X(82324568, "Queries", "Query_GetData")
+  X(823298F0, "Textures/Resources", "IB_Unlock")
+
+#define SSX_D3D_SIMPLE_APIS(X)       \
+  SSX_D3D_SHARED_SIMPLE_APIS(X)      \
+  SSX_D3D_TRACE_ONLY_SIMPLE_APIS(X)
 
 // Custom-decoded APIs (each also gets a standard counter slot).
 #define SSX_D3D_CUSTOM_APIS(X)                                        \
@@ -432,49 +404,7 @@ uint64_t HashGuestBytes(uint8_t* base, uint32_t guest_addr, uint32_t size) noexc
   X(82321E80) X(82321EB0) X(82322128) X(823222D0) X(82322370) X(823223C8) \
   X(823224E8) X(82322548) X(82322738) X(823227A8) X(823227F8) X(82322848)
 
-// "Should never run" set: static analysis predicts 0 runtime hits.
-#define SSX_D3D_NEVER_RUN_APIS(X)                                     \
-  /* D3D Command Buffer APIs (0x823374A0-0x82339288) */               \
-  X(823374A0, "CmdBuf_D3D", "CreateCommandBuffer")                    \
-  X(82337550, "CmdBuf_D3D", "CreateGrowableCommandBuffer")            \
-  X(823375D0, "CmdBuf_D3D", "BeginCommandBuffer")                     \
-  X(82337B40, "CmdBuf_D3D", "EndCommandBuffer")                       \
-  X(82337F78, "CmdBuf_D3D", "CmdBuf_GetSize")                         \
-  X(823380D0, "CmdBuf_D3D", "RunCommandBuffer")                       \
-  X(82338750, "CmdBuf_D3D", "CmdBuf_InsertMarker")                    \
-  X(823387D8, "CmdBuf_D3D", "CmdBuf_Fixup_823387D8")                  \
-  X(82338860, "CmdBuf_D3D", "CmdBuf_Fixup_82338860")                  \
-  X(823388D0, "CmdBuf_D3D", "CmdBuf_Fixup_823388D0")                  \
-  X(823388F8, "CmdBuf_D3D", "CmdBuf_Fixup_823388F8")                  \
-  X(82338A18, "CmdBuf_D3D", "CmdBuf_Fixup_82338A18")                  \
-  X(82338B60, "CmdBuf_D3D", "CmdBuf_Fixup_82338B60")                  \
-  X(82338DF8, "CmdBuf_D3D", "CmdBuf_Fixup_82338DF8")                  \
-  X(82338E80, "CmdBuf_D3D", "CmdBuf_Fixup_82338E80")                  \
-  X(82338FD8, "CmdBuf_D3D", "CmdBuf_Fixup_82338FD8")                  \
-  X(82338FE0, "CmdBuf_D3D", "CmdBuf_Fixup_82338FE0")                  \
-  X(82338FE8, "CmdBuf_D3D", "CmdBuf_Fixup_82338FE8")                  \
-  X(82339070, "CmdBuf_D3D", "CmdBuf_Fixup_82339070")                  \
-  X(82339138, "CmdBuf_D3D", "CmdBuf_Fixup_82339138")                  \
-  X(82339288, "CmdBuf_D3D", "CmdBuf_Fixup_82339288")                  \
-  /* EA Command Buffer wrappers */                                    \
-  X(82A8D6D0, "CmdBuf_EA", "EA_CmdBuf_Create")                        \
-  X(82A8F070, "CmdBuf_EA", "EA_CmdBuf_Begin")                         \
-  X(82A8F200, "CmdBuf_EA", "EA_CmdBuf_End")                           \
-  X(82A8DAB8, "CmdBuf_EA", "EA_CmdBuf_Run")                           \
-  /* Direct-PM4 EA funcs (unreferenced in static analysis) */         \
-  X(82F4FD28, "DirectPM4_EA", "EA_DirectPM4_82F4FD28")                \
-  X(82F4FF78, "DirectPM4_EA", "EA_DirectPM4_NOP_82F4FF78")            \
-  X(82F602D8, "DirectPM4_EA", "EA_DirectPM4_PatchNOP_82F602D8")       \
-  X(82F605A0, "DirectPM4_EA", "EA_DirectPM4_IB_82F605A0")             \
-  X(82F605E8, "DirectPM4_EA", "EA_DirectPM4_IB_82F605E8")             \
-  /* MemExport EA funcs (unreferenced in static analysis) */          \
-  X(828D45D0, "MemExport_EA", "EA_MemExportStream")                   \
-  X(828DDF78, "MemExport_EA", "EA_MemExportMesh")                     \
-  X(828E5B38, "MemExport_EA", "EA_MemExport_4B00_Builder")            \
-  /* Dead EA shader loaders (unreferenced in static analysis) */      \
-  X(82F502B8, "DeadShader_EA", "EA_DeadShaderLoader_82F502B8")        \
-  X(82F50300, "DeadShader_EA", "EA_DeadShaderLoader_82F50300")        \
-  X(82F805E8, "DeadShader_EA", "EA_DeadShaderLoader_82F805E8")
+// SSX_D3D_NEVER_RUN_APIS is defined in d3d_trace.h for shared hook dispatch.
 
 // ============================================================================
 // Slot Enumerations & Trace State
@@ -622,13 +552,14 @@ TraceState& State() {
 }
 
 inline bool TraceEnabled() noexcept {
-  return State().enabled.load(std::memory_order_relaxed);
+  return ssx::g_d3d_trace_enabled.load(std::memory_order_relaxed);
 }
 
 inline void RefreshEnabledFromCvar() noexcept {
   bool on = REXCVAR_GET(ssx_d3d_trace);
   auto& st = State();
   st.enabled.store(on, std::memory_order_relaxed);
+  ssx::g_d3d_trace_enabled.store(on, std::memory_order_relaxed);
   if (on) {
     st.ever_enabled.store(true, std::memory_order_relaxed);
   }
@@ -1121,6 +1052,8 @@ struct TraceExitGuard {
 
 namespace ssx {
 
+std::atomic<bool> g_d3d_trace_enabled{false};
+
 void D3dTraceInit() {
   RefreshEnabledFromCvar();
   if (TraceEnabled()) {
@@ -1168,10 +1101,119 @@ void D3dTraceShutdown() {
   DumpTraceReportLocked(st, "exit final");
 }
 
+void D3dTraceSharedSimple(SharedSimpleApi api) noexcept {
+  // SSX_D3D_SHARED_SIMPLE_APIS is the prefix of ApiSlot, so indices match 1:1.
+  CountApi(static_cast<ApiSlot>(api));
+}
+
+void D3dTraceNeverRun(NeverRunApi api, uint32_t caller_lr) {
+  RecordNeverRun(static_cast<NeverRunSlot>(api), caller_lr);
+}
+
+void D3dTraceCreateDevice() {
+  RefreshEnabledFromCvar();
+  if (TraceEnabled()) [[unlikely]] {
+    CountApi(kApi_823361E0);
+  }
+}
+
+void D3dTraceResolve(PPCContext& ctx, uint8_t* base) {
+  auto& st = State();
+  st.apis[kApi_823418A8].cur_frame.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t flags = ctx.r4.u32;
+  const uint32_t dest_tex = ctx.r6.u32;
+  const uint32_t dest_level = ctx.r8.u32;
+  const uint32_t dest_slice = ctx.r9.u32;
+  const uint32_t lr = static_cast<uint32_t>(ctx.lr);
+  const int exp_bias = SignExtend6((flags >> 26) & 0x3Fu);
+  std::string tex_desc = DescribeDestTexture(base, dest_tex);
+  uint32_t params_ptr = 0;
+  if (IsPlausibleGuestAddr(ctx.r1.u32 + 100u)) {
+    params_ptr = LoadGuestU32(base, ctx.r1.u32 + 100u);
+  }
+
+  std::lock_guard lock(st.data_mutex);
+  st.resolve_flags.Add(flags);
+  st.resolve_exp_bias.Add(exp_bias);
+  st.resolve_dest_level.Add(dest_level);
+  st.resolve_dest_slice.Add(dest_slice);
+  st.resolve_dest_tex.Add(tex_desc);
+  st.resolve_caller_lr.Add(lr);
+  if (params_ptr != 0) {
+    ++st.resolve_with_params;
+  }
+}
+
+void D3dTraceDrawVertices(uint32_t prim_type) { RecordDrawPrim(kApi_82335488, prim_type); }
+void D3dTraceDrawIndexedVertices(uint32_t prim_type) { RecordDrawPrim(kApi_823358A0, prim_type); }
+void D3dTraceDrawVerticesUP(uint32_t prim_type) { RecordDrawPrim(kApi_82334E60, prim_type); }
+void D3dTraceDrawIndexedVerticesUP(uint32_t prim_type) {
+  RecordDrawPrim(kApi_823353E8, prim_type);
+}
+
+void D3dTraceBeginTiling(PPCContext& ctx, uint8_t* base) {
+  auto& st = State();
+  st.apis[kApi_82343B60].cur_frame.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t flags = ctx.r4.u32;
+  const uint32_t count = ctx.r5.u32;
+  const uint32_t rects_ptr = ctx.r6.u32;
+
+  std::string desc = "count=" + std::to_string(count);
+  if (count > 0 && IsPlausibleGuestAddr(rects_ptr)) {
+    const uint32_t capped = std::min(count, 16u);
+    desc += " [";
+    for (uint32_t i = 0; i < capped; ++i) {
+      const uint32_t off = rects_ptr + i * 16u;
+      const uint32_t x1 = LoadGuestU32(base, off + 0);
+      const uint32_t y1 = LoadGuestU32(base, off + 4);
+      const uint32_t x2 = LoadGuestU32(base, off + 8);
+      const uint32_t y2 = LoadGuestU32(base, off + 12);
+      char rb[48];
+      std::snprintf(rb, sizeof(rb), "%s(%u,%u)-(%u,%u)", i ? ", " : "", x1, y1, x2, y2);
+      desc += rb;
+    }
+    if (count > capped) {
+      desc += ", ...";
+    }
+    desc += "]";
+  }
+
+  std::lock_guard lock(st.data_mutex);
+  st.begintiling_flags.Add(flags);
+  st.begintiling_rects.Add(desc);
+}
+
+void D3dTraceEndTiling(PPCContext& ctx, uint8_t* base) {
+  auto& st = State();
+  st.apis[kApi_82343ED8].cur_frame.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t flags = ctx.r4.u32;
+  const uint32_t dest_tex = ctx.r6.u32;
+  const int exp_bias = SignExtend6((flags >> 26) & 0x3Fu);
+  std::string tex_desc = DescribeDestTexture(base, dest_tex);
+
+  std::lock_guard lock(st.data_mutex);
+  st.endtiling_flags.Add(flags);
+  st.endtiling_exp_bias.Add(exp_bias);
+  st.endtiling_dest_tex.Add(tex_desc);
+}
+
+void D3dTraceCreateQuery(uint32_t qtype) {
+  auto& st = State();
+  st.apis[kApi_82323F70].cur_frame.fetch_add(1, std::memory_order_relaxed);
+  if (qtype < st.query_type_fast.size()) {
+    st.query_type_fast[qtype].fetch_add(1, std::memory_order_relaxed);
+  } else {
+    std::lock_guard lock(st.data_mutex);
+    st.query_type_overflow.Add(qtype);
+  }
+}
+
 }  // namespace ssx
 
 // ============================================================================
-// Guest Hooks: Simple Counter APIs
+// Guest Hooks: Trace-Only Simple Counter APIs
+// (Shared M0 APIs, Never-Run traps, Direct3D_CreateDevice, Resolve, Draw*,
+// Begin/EndTiling, and CreateQuery are hooked in src/native_renderer/d3d_hooks.cpp)
 // ============================================================================
 
 #define DEFINE_SIMPLE_API_HOOK(ADDR, CAT, NAME) \
@@ -1183,7 +1225,7 @@ void D3dTraceShutdown() {
     __imp__sub_##ADDR(ctx, base);               \
   }
 
-SSX_D3D_SIMPLE_APIS(DEFINE_SIMPLE_API_HOOK)
+SSX_D3D_TRACE_ONLY_SIMPLE_APIS(DEFINE_SIMPLE_API_HOOK)
 #undef DEFINE_SIMPLE_API_HOOK
 
 // ============================================================================
@@ -1204,35 +1246,8 @@ SSX_D3D_SPLIT_STATE_TABLE(DEFINE_SPLIT_STATE_HOOK)
 #undef DEFINE_SPLIT_STATE_HOOK
 
 // ============================================================================
-// Guest Hooks: "Should Never Run" Dead / Unused Paths
+// Guest Hooks: Trace-Only Custom Decoded APIs
 // ============================================================================
-
-#define DEFINE_NEVER_RUN_HOOK(ADDR, CAT, NAME)                              \
-  REX_EXTERN(__imp__sub_##ADDR);                                            \
-  REX_HOOK_RAW(sub_##ADDR) {                                                \
-    if (TraceEnabled()) [[unlikely]] {                                      \
-      RecordNeverRun(kNever_##ADDR, static_cast<uint32_t>(ctx.lr));         \
-    }                                                                       \
-    __imp__sub_##ADDR(ctx, base);                                           \
-  }
-
-SSX_D3D_NEVER_RUN_APIS(DEFINE_NEVER_RUN_HOOK)
-#undef DEFINE_NEVER_RUN_HOOK
-
-// ============================================================================
-// Guest Hooks: Custom Decoded APIs
-// ============================================================================
-
-// Direct3D_CreateDevice (0x823361E0): also re-syncs cvar in case guest starts
-// before OnPostSetup or cvar was changed late.
-REX_EXTERN(__imp__sub_823361E0);
-REX_HOOK_RAW(sub_823361E0) {
-  RefreshEnabledFromCvar();
-  if (TraceEnabled()) [[unlikely]] {
-    CountApi(kApi_823361E0);
-  }
-  __imp__sub_823361E0(ctx, base);
-}
 
 // SetRenderTarget (0x82322EB8): r3=pDevice, r4=RenderTargetIndex, r5=pRenderTarget
 REX_EXTERN(__imp__sub_82322EB8);
@@ -1254,77 +1269,6 @@ REX_HOOK_RAW(sub_82322EB8) {
     }
   }
   __imp__sub_82322EB8(ctx, base);
-}
-
-// Resolve (0x823418A8):
-//   r3=pDevice, r4=Flags, r5=pSourceRect, r6=pDestTexture, r7=pDestPoint,
-//   r8=DestLevel, r9=DestSliceOrFace, r10=pClearColor, f1=ClearZ,
-//   stack[r1+92]=ClearStencil, stack[r1+100]=pParameters
-REX_EXTERN(__imp__sub_823418A8);
-REX_HOOK_RAW(sub_823418A8) {
-  if (TraceEnabled()) [[unlikely]] {
-    auto& st = State();
-    st.apis[kApi_823418A8].cur_frame.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t flags = ctx.r4.u32;
-    const uint32_t dest_tex = ctx.r6.u32;
-    const uint32_t dest_level = ctx.r8.u32;
-    const uint32_t dest_slice = ctx.r9.u32;
-    const uint32_t lr = static_cast<uint32_t>(ctx.lr);
-    const int exp_bias = SignExtend6((flags >> 26) & 0x3Fu);
-    std::string tex_desc = DescribeDestTexture(base, dest_tex);
-    uint32_t params_ptr = 0;
-    if (IsPlausibleGuestAddr(ctx.r1.u32 + 100u)) {
-      params_ptr = LoadGuestU32(base, ctx.r1.u32 + 100u);
-    }
-
-    std::lock_guard lock(st.data_mutex);
-    st.resolve_flags.Add(flags);
-    st.resolve_exp_bias.Add(exp_bias);
-    st.resolve_dest_level.Add(dest_level);
-    st.resolve_dest_slice.Add(dest_slice);
-    st.resolve_dest_tex.Add(tex_desc);
-    st.resolve_caller_lr.Add(lr);
-    if (params_ptr != 0) {
-      ++st.resolve_with_params;
-    }
-  }
-  __imp__sub_823418A8(ctx, base);
-}
-
-// DrawVertices (0x82335488): r3=pDevice, r4=PrimitiveType
-REX_EXTERN(__imp__sub_82335488);
-REX_HOOK_RAW(sub_82335488) {
-  if (TraceEnabled()) [[unlikely]] {
-    RecordDrawPrim(kApi_82335488, ctx.r4.u32);
-  }
-  __imp__sub_82335488(ctx, base);
-}
-
-// DrawIndexedVertices (0x823358A0): r3=pDevice, r4=PrimitiveType
-REX_EXTERN(__imp__sub_823358A0);
-REX_HOOK_RAW(sub_823358A0) {
-  if (TraceEnabled()) [[unlikely]] {
-    RecordDrawPrim(kApi_823358A0, ctx.r4.u32);
-  }
-  __imp__sub_823358A0(ctx, base);
-}
-
-// DrawVerticesUP (0x82334E60): r3=pDevice, r4=PrimitiveType
-REX_EXTERN(__imp__sub_82334E60);
-REX_HOOK_RAW(sub_82334E60) {
-  if (TraceEnabled()) [[unlikely]] {
-    RecordDrawPrim(kApi_82334E60, ctx.r4.u32);
-  }
-  __imp__sub_82334E60(ctx, base);
-}
-
-// DrawIndexedVerticesUP (0x823353E8): r3=pDevice, r4=PrimitiveType
-REX_EXTERN(__imp__sub_823353E8);
-REX_HOOK_RAW(sub_823353E8) {
-  if (TraceEnabled()) [[unlikely]] {
-    RecordDrawPrim(kApi_823353E8, ctx.r4.u32);
-  }
-  __imp__sub_823353E8(ctx, base);
 }
 
 // CreateVertexShader (0x8232D9A8): r3=pFunction (X360 compiled shader container)
@@ -1420,81 +1364,4 @@ REX_HOOK_RAW(sub_823286F0) {
     }
   }
   __imp__sub_823286F0(ctx, base);
-}
-
-// BeginTiling (0x82343B60):
-//   r3=pDevice, r4=Flags, r5=Count, r6=pTileRects (array of {x1,y1,x2,y2} u32),
-//   r7=pClearColor, f1=ClearZ, r9=ClearStencil
-REX_EXTERN(__imp__sub_82343B60);
-REX_HOOK_RAW(sub_82343B60) {
-  if (TraceEnabled()) [[unlikely]] {
-    auto& st = State();
-    st.apis[kApi_82343B60].cur_frame.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t flags = ctx.r4.u32;
-    const uint32_t count = ctx.r5.u32;
-    const uint32_t rects_ptr = ctx.r6.u32;
-
-    std::string desc = "count=" + std::to_string(count);
-    if (count > 0 && IsPlausibleGuestAddr(rects_ptr)) {
-      const uint32_t capped = std::min(count, 16u);
-      desc += " [";
-      for (uint32_t i = 0; i < capped; ++i) {
-        const uint32_t off = rects_ptr + i * 16u;
-        const uint32_t x1 = LoadGuestU32(base, off + 0);
-        const uint32_t y1 = LoadGuestU32(base, off + 4);
-        const uint32_t x2 = LoadGuestU32(base, off + 8);
-        const uint32_t y2 = LoadGuestU32(base, off + 12);
-        char rb[48];
-        std::snprintf(rb, sizeof(rb), "%s(%u,%u)-(%u,%u)", i ? ", " : "", x1, y1, x2, y2);
-        desc += rb;
-      }
-      if (count > capped) {
-        desc += ", ...";
-      }
-      desc += "]";
-    }
-
-    std::lock_guard lock(st.data_mutex);
-    st.begintiling_flags.Add(flags);
-    st.begintiling_rects.Add(desc);
-  }
-  __imp__sub_82343B60(ctx, base);
-}
-
-// EndTiling (0x82343ED8):
-//   r3=pDevice, r4=ResolveFlags, r5=pResolveRects, r6=pDestTexture,
-//   r7=pClearColor, f1=ClearZ, r9=ClearStencil, r10=pParameters
-REX_EXTERN(__imp__sub_82343ED8);
-REX_HOOK_RAW(sub_82343ED8) {
-  if (TraceEnabled()) [[unlikely]] {
-    auto& st = State();
-    st.apis[kApi_82343ED8].cur_frame.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t flags = ctx.r4.u32;
-    const uint32_t dest_tex = ctx.r6.u32;
-    const int exp_bias = SignExtend6((flags >> 26) & 0x3Fu);
-    std::string tex_desc = DescribeDestTexture(base, dest_tex);
-
-    std::lock_guard lock(st.data_mutex);
-    st.endtiling_flags.Add(flags);
-    st.endtiling_exp_bias.Add(exp_bias);
-    st.endtiling_dest_tex.Add(tex_desc);
-  }
-  __imp__sub_82343ED8(ctx, base);
-}
-
-// CreateQuery (0x82323F70): r3=pDevice, r4=D3DQUERYTYPE (8=EVENT, 9=OCCLUSION, 10=TIMESTAMP)
-REX_EXTERN(__imp__sub_82323F70);
-REX_HOOK_RAW(sub_82323F70) {
-  if (TraceEnabled()) [[unlikely]] {
-    auto& st = State();
-    st.apis[kApi_82323F70].cur_frame.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t qtype = ctx.r4.u32;
-    if (qtype < st.query_type_fast.size()) {
-      st.query_type_fast[qtype].fetch_add(1, std::memory_order_relaxed);
-    } else {
-      std::lock_guard lock(st.data_mutex);
-      st.query_type_overflow.Add(qtype);
-    }
-  }
-  __imp__sub_82323F70(ctx, base);
 }

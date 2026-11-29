@@ -9,6 +9,7 @@
 
 #include "d3d_trace.h"
 #include "frame_stats.h"
+#include "native_renderer/d3d_hooks.h"
 
 REXCVAR_DEFINE_BOOL(ssx_show_fps, true, "SSX",
                     "Show the guest frame rate overlay in the top-left corner.");
@@ -38,7 +39,11 @@ REX_HOOK_RAW(sub_8233D770) {
   static uint32_t overlay_frames = 0, log_frames = 0;
   static double max_frame_ms = 0;
 
-  __imp__sub_8233D770(ctx, base);
+  if (ssx::native::IsEnabled()) {
+    ssx::native::OnSwap(ctx, base);
+  } else {
+    __imp__sub_8233D770(ctx, base);
+  }
   ssx::D3dTraceOnPresent();
 
   auto now = clock::now();

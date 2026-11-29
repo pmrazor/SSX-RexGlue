@@ -20,8 +20,11 @@
 | `ssx_datarefs.toml` | Function entry points found from data / `lis`+`addi` references (script-generated) |
 | `generated/` | Codegen output. Gitignored. Never commit or redistribute. Functions are named `sub_XXXXXXXX` after guest addresses |
 | `src/main.cpp` | Entry point (`REX_DEFINE_APP`) |
-| `src/ssx_app.h` | `SsxApp` (`rex::ReXApp` subclass); creates/destroys the FPS overlay |
+| `src/ssx_app.h` | `SsxApp` (`rex::ReXApp` subclass); wires `NativeGraphicsSystem` in native mode and creates/destroys the FPS overlay |
 | `src/overrides.cpp` | Guest hooks and the `ssx_*` cvars |
+| `src/native_renderer/native_graphics_system.{h,cpp}` | `IGraphicsSystem` implementation for `--ssx_renderer=native` (VulkanPresenter, GPU MMIO `0x7FC80000`, VBlank thread, no Xenos CP) |
+| `src/native_renderer/native_renderer.{h,cpp}` | Native Vulkan D3D9 HLE renderer (host fence timeline, async resource sync, M0 clear output) |
+| `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native` and `--ssx_d3d_trace` |
 | `src/d3d_trace.h`, `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
 | `src/fps_overlay.h`, `src/frame_stats.h` | ImGui FPS overlay and the guest frame stats it displays |
 | `src/crash_handler.cpp` | Windows crash reporting to `ssx_crash.txt` |
@@ -60,7 +63,8 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
 ```
 
 - Launchers in `scripts/` expect the game folder next to the exe as `game`.
-- Main cvars (full table in README "Options"): `--ssx_render_fps` (default 60,
+- Main cvars (full table in README "Options"): `--ssx_renderer=xenos|native`
+  (default `xenos`), `--ssx_render_fps` (default 60,
   0 = uncapped), `--ssx_present_interval` (guest vblanks per flip),
   `--video_mode_refresh_rate` (240 → 120 fps), `--resolution_scale=2`,
   `--render_target_path_d3d12=rov`, `--gpu_backend=vulkan|d3d12`, `--ssx_show_fps`,
@@ -125,4 +129,6 @@ Hand-fixed boundaries go to `ssx_functions.toml`. Re-run codegen afterwards.
 - Windows D3D12 and Vulkan work (D3D12 holds 120 fps at 1x).
 - macOS (Vulkan via MoltenVK) runs, but performance is limited by Xenos emulation.
 - A native Vulkan D3D9 HLE renderer (hooking guest D3D calls instead of emulating
-  the GPU) is designed in `docs/native-renderer.md` and ready for M0 implementation.
+  the GPU) is designed in `docs/native-renderer.md`; milestone M0 (`--ssx_renderer=native`:
+  `NativeGraphicsSystem`, `VulkanPresenter` clear output, host fence timeline, and VBlank pacing
+  with no `rexgpu-xenos` loaded) is implemented.

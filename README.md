@@ -89,6 +89,7 @@ An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it)
 
 | Option | Effect |
 |---|---|
+| `--ssx_renderer=xenos\|native` | Renderer backend: `xenos` (default GPU emulation plugin) or `native` (experimental Vulkan D3D9 HLE renderer, M0) |
 | `--ssx_render_fps=N` | Game render loop rate (game default 60, `0` = uncapped) |
 | `--ssx_present_interval=N` | Guest vblanks per flip (game default 2) |
 | `--video_mode_refresh_rate=N` | Guest refresh rate; frames ≤ rate / interval (240 → 120 fps) |
@@ -116,6 +117,7 @@ to the exe.
 | `ssx_functions.toml` | Hand-fixed function boundaries |
 | `ssx_datarefs.toml` | Function entry points found from data and `lis`/`addi` references |
 | `src/overrides.cpp` | Guest hooks: `mfvscr` stub, frame-rate unlock (render loop interval, present interval), FPS counter |
+| `src/native_renderer/` | Experimental Vulkan D3D9 HLE renderer (`--ssx_renderer=native`) and consolidated D3D9 hooks |
 | `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
 | `src/fps_overlay.h` | ImGui FPS overlay (external overlays can't hook the runtime's swap chain) |
 | `src/crash_handler.cpp` | Crash reporting to `ssx_crash.txt` |

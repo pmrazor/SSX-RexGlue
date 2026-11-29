@@ -11,6 +11,9 @@
 
 #include "d3d_trace.h"
 #include "fps_overlay.h"
+#include "native_renderer/d3d_hooks.h"
+#include "native_renderer/native_graphics_system.h"
+#include "native_renderer/native_renderer.h"
 
 REXCVAR_DECLARE(bool, ssx_show_fps);
 
@@ -24,7 +27,18 @@ class SsxApp : public rex::ReXApp {
         PPCImageConfig));
   }
 
-  void OnPostSetup() override { ssx::D3dTraceInit(); }
+  void OnPreSetup(rex::RuntimeConfig& config) override {
+    ssx::native::InitHooksMode();
+    if (ssx::native::IsEnabled()) {
+      config.gpu_plugin.clear();
+      config.graphics = std::make_unique<ssx::native::NativeGraphicsSystem>();
+    }
+  }
+
+  void OnPostSetup() override {
+    ssx::native::InitHooksMode();
+    ssx::D3dTraceInit();
+  }
 
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
     if (REXCVAR_GET(ssx_show_fps)) {
@@ -32,6 +46,9 @@ class SsxApp : public rex::ReXApp {
     }
   }
   void OnShutdown() override {
+    if (ssx::native::IsEnabled()) {
+      ssx::native::NativeRenderer::Get().LogSummary();
+    }
     ssx::D3dTraceShutdown();
     fps_overlay_.reset();
   }

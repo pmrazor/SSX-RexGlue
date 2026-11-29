@@ -16,6 +16,9 @@ set(SSX_SOURCES
     src/overrides.cpp
     src/d3d_trace.cpp
     src/crash_handler.cpp
+    src/native_renderer/native_graphics_system.cpp
+    src/native_renderer/native_renderer.cpp
+    src/native_renderer/d3d_hooks.cpp
 )
 
 if(WIN32)
@@ -25,6 +28,15 @@ else()
 endif()
 
 rexglue_setup_target(ssx GPU_PLUGINS xenos)
+
+# rex/ui/renderdoc_api.h (pulled in by rex/ui/vulkan/*.h) includes <renderdoc_app.h>,
+# which the SDK installs under include/renderdoc.
+get_target_property(SSX_REX_INCLUDES rex::runtime INTERFACE_INCLUDE_DIRECTORIES)
+foreach(inc IN LISTS SSX_REX_INCLUDES)
+    if(EXISTS "${inc}/renderdoc/renderdoc_app.h")
+        target_include_directories(ssx PRIVATE "${inc}/renderdoc")
+    endif()
+endforeach()
 
 # One function with ~110k registration calls: optimizing it takes Apple clang
 # far longer than the rest of the build combined, and it only runs once.
