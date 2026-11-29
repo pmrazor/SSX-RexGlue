@@ -134,5 +134,7 @@ void D3dTraceDrawIndexedVerticesUP(uint32_t prim_type);
 void D3dTraceBeginTiling(PPCContext& ctx, uint8_t* base);
 void D3dTraceEndTiling(PPCContext& ctx, uint8_t* base);
 void D3dTraceCreateQuery(uint32_t query_type);
+void D3dTraceCreateVertexShader(uint8_t* base, uint32_t func_addr, uint32_t caller_lr);
+void D3dTraceCreatePixelShader(uint8_t* base, uint32_t func_addr, uint32_t caller_lr);
 
 }  // namespace ssx

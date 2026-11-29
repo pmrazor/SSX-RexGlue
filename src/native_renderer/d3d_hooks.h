@@ -9,6 +9,7 @@
 struct PPCContext;
 
 REXCVAR_DECLARE(std::string, ssx_renderer);
+REXCVAR_DECLARE(bool, ssx_native_shader_test);
 
 namespace ssx::native {
 

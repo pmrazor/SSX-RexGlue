@@ -175,7 +175,7 @@ In `xenos` mode, every hook reduces to a single relaxed atomic branch (`!g_nativ
 | | `0x82335488` | `DrawVertices` | 1,155,959 | **Suppress orig** | `r4=PrimType, r5=StartVtx, r6=VtxCount` |
 | | `0x82334E60` | `DrawVerticesUP` | 456,341 | **Suppress orig** | `r4=PrimType, r5=VtxCount, r6=pData, r7=Stride` |
 | | `0x823353E8` | `DrawIndexedVerticesUP` | 0 | **Suppress + warn** | Defensive implementation or loud trap if ever hit |
-| **Shaders & Input** | `0x8232D9A8` / `0x8232D5C8` | `CreateVertexShader` / `CreatePixelShader` | 872 / 829 | **Run orig + register** | `r3=pFunction`; indexes guest shader object → ucode + `XGMICROCODE` header + patch table |
+| **Shaders & Input** | `0x8232D9A8` / `0x8232D5C8` | `CreateVertexShader` / `CreatePixelShader` | 872 / 829 | **Run orig + register** | `r3=pFunction`; indexes guest shader object → ucode + `XGMICROCODE` header + patch table. Header `+4`/`+8` = ucode blob offset/size; `+0x18` = offset of a program descriptor whose `+0`/`+4` give the Xenos program's offset/size inside the blob (non-zero when literal constants precede it, e.g. `0xC0`) |
 | | `0x8232DE30` | `CreateVertexDeclaration` | 51 | **Run orig + register** | `r3=pElements` (`D3DVERTEXELEMENT9[]` terminated by stream `0xFF`); hashes & caches layout |
 | | `0x8232DEB0` | `SetShaderGPRAllocation` | 908,583 | **Suppress orig (no-op)** | No-op on host GPU (prevents `SQ_GPR_MANAGEMENT` ring writes) |
 | | `0x823439F0` | `SetPredication` | 49,659 | **Suppress orig** | Prevents `PM4_SET_BIN_MASK_LO` ring writes; asserts `r4 == 0` *(verify M2)* |

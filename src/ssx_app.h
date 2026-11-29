@@ -45,16 +45,30 @@ class SsxApp : public rex::ReXApp {
       fps_overlay_ = std::make_unique<FpsOverlay>(drawer);
     }
   }
+  bool OnWindowCloseRequested() override {
+    FlushDiagnosticsOnce();
+    return true;
+  }
+
   void OnShutdown() override {
-    if (ssx::native::IsEnabled()) {
-      ssx::native::NativeRenderer::Get().LogSummary();
-    }
-    ssx::D3dTraceShutdown();
+    FlushDiagnosticsOnce();
     fps_overlay_.reset();
   }
 
  private:
+  void FlushDiagnosticsOnce() {
+    if (diagnostics_flushed_) {
+      return;
+    }
+    diagnostics_flushed_ = true;
+    if (ssx::native::IsEnabled()) {
+      ssx::native::NativeRenderer::Get().LogSummary();
+    }
+    ssx::D3dTraceShutdown();
+  }
+
   std::unique_ptr<FpsOverlay> fps_overlay_;
+  bool diagnostics_flushed_ = false;
 
   // Override virtual hooks for customization:
   // void OnPostInitLogging() override {}

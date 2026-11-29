@@ -29,12 +29,17 @@ REXCVAR_DEFINE_STRING(ssx_renderer, "xenos", "SSX",
     .allowed({"xenos", "native"})
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(ssx_native_shader_test, false, "SSX",
+                    "Smoke-test SpirvShaderTranslator on guest VS/PS microcode in "
+                    "--ssx_renderer=native mode.");
+
 // Swap scheduler (sub_8233C870, hooked in src/overrides.cpp for --ssx_present_interval).
 extern "C" REX_FUNC(sub_8233C870);
 
 namespace {
 
 std::atomic<bool> g_native_enabled{false};
+std::atomic<bool> g_native_shader_test{false};
 // True on the thread currently inside Direct3D_CreateDevice(HAL) so internal
 // startup calls build the authentic guest D3DDevice struct.
 thread_local bool g_in_create_device = false;
@@ -124,6 +129,8 @@ namespace ssx::native {
 void InitHooksMode() noexcept {
   const bool native = (REXCVAR_GET(ssx_renderer) == "native");
   g_native_enabled.store(native, std::memory_order_release);
+  g_native_shader_test.store(native && REXCVAR_GET(ssx_native_shader_test),
+                             std::memory_order_release);
 }
 
 bool IsEnabled() noexcept { return g_native_enabled.load(std::memory_order_relaxed); }
@@ -729,3 +736,33 @@ REX_HOOK_RAW(sub_82323F70) {
 
 SSX_D3D_NEVER_RUN_APIS(DEFINE_NEVER_RUN_CONSOLIDATED_HOOK)
 #undef DEFINE_NEVER_RUN_CONSOLIDATED_HOOK
+
+// ============================================================================
+// Shaders (CreateVertexShader / CreatePixelShader)
+// ============================================================================
+
+// CreateVertexShader (0x8232D9A8): r3=pFunction (X360 compiled shader container)
+REX_EXTERN(__imp__sub_8232D9A8);
+REX_HOOK_RAW(sub_8232D9A8) {
+  const uint32_t func_addr = ctx.r3.u32;
+  if (ssx::D3dTraceEnabled()) [[unlikely]] {
+    ssx::D3dTraceCreateVertexShader(base, func_addr, static_cast<uint32_t>(ctx.lr));
+  }
+  if (g_native_shader_test.load(std::memory_order_relaxed)) [[unlikely]] {
+    ssx::native::NativeRenderer::Get().OnCreateShaderForTest(/*is_pixel=*/false, base, func_addr);
+  }
+  __imp__sub_8232D9A8(ctx, base);
+}
+
+// CreatePixelShader (0x8232D5C8): r3=pFunction (X360 compiled shader container)
+REX_EXTERN(__imp__sub_8232D5C8);
+REX_HOOK_RAW(sub_8232D5C8) {
+  const uint32_t func_addr = ctx.r3.u32;
+  if (ssx::D3dTraceEnabled()) [[unlikely]] {
+    ssx::D3dTraceCreatePixelShader(base, func_addr, static_cast<uint32_t>(ctx.lr));
+  }
+  if (g_native_shader_test.load(std::memory_order_relaxed)) [[unlikely]] {
+    ssx::native::NativeRenderer::Get().OnCreateShaderForTest(/*is_pixel=*/true, base, func_addr);
+  }
+  __imp__sub_8232D5C8(ctx, base);
+}

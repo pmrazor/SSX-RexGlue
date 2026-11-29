@@ -17,6 +17,8 @@
 
 #include "d3d_trace.h"
 
+#include "native_renderer/native_renderer.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -871,6 +873,25 @@ void DumpTraceReportLocked(TraceState& st, const char* reason) {
                    std::snprintf(b, sizeof(b), "0x%08X", lr);
                    return std::string(b);
                  });
+  {
+    const auto shader_test = ssx::native::NativeRenderer::Get().GetShaderTestSnapshot();
+    if (shader_test.enabled || shader_test.vs_calls > 0 || shader_test.ps_calls > 0) {
+      std::fprintf(f,
+                   "  Native SpirvShaderTranslator test (spirv_tools=%s):\n"
+                   "    VS: calls=%" PRIu64 ", ok=%" PRIu64 ", failed=%" PRIu64 "\n"
+                   "    PS: calls=%" PRIu64 ", ok=%" PRIu64 ", failed=%" PRIu64 "\n"
+                   "    bad_headers=%" PRIu64 ", recorded_failures=%zu\n",
+                   shader_test.spirv_tools_active ? "enabled" : "unavailable",
+                   shader_test.vs_calls, shader_test.vs_translated_ok, shader_test.vs_failed,
+                   shader_test.ps_calls, shader_test.ps_translated_ok, shader_test.ps_failed,
+                   shader_test.bad_headers, shader_test.failures.size());
+      for (const auto& fail : shader_test.failures) {
+        std::fprintf(f, "      [%s hash=0x%016" PRIX64 " bytes=%u] %s\n",
+                     fail.is_pixel ? "PS" : "VS", fail.ucode_hash, fail.ucode_bytes,
+                     fail.reason.c_str());
+      }
+    }
+  }
   std::fprintf(f, "\n");
 
   // --------------------------------------------------------------------------
@@ -1208,6 +1229,14 @@ void D3dTraceCreateQuery(uint32_t qtype) {
   }
 }
 
+void D3dTraceCreateVertexShader(uint8_t* base, uint32_t func_addr, uint32_t caller_lr) {
+  RecordShaderCreate(kApi_8232D9A8, State().vs_stats, base, func_addr, caller_lr);
+}
+
+void D3dTraceCreatePixelShader(uint8_t* base, uint32_t func_addr, uint32_t caller_lr) {
+  RecordShaderCreate(kApi_8232D5C8, State().ps_stats, base, func_addr, caller_lr);
+}
+
 }  // namespace ssx
 
 // ============================================================================
@@ -1269,26 +1298,6 @@ REX_HOOK_RAW(sub_82322EB8) {
     }
   }
   __imp__sub_82322EB8(ctx, base);
-}
-
-// CreateVertexShader (0x8232D9A8): r3=pFunction (X360 compiled shader container)
-REX_EXTERN(__imp__sub_8232D9A8);
-REX_HOOK_RAW(sub_8232D9A8) {
-  if (TraceEnabled()) [[unlikely]] {
-    RecordShaderCreate(kApi_8232D9A8, State().vs_stats, base, ctx.r3.u32,
-                       static_cast<uint32_t>(ctx.lr));
-  }
-  __imp__sub_8232D9A8(ctx, base);
-}
-
-// CreatePixelShader (0x8232D5C8): r3=pFunction (X360 compiled shader container)
-REX_EXTERN(__imp__sub_8232D5C8);
-REX_HOOK_RAW(sub_8232D5C8) {
-  if (TraceEnabled()) [[unlikely]] {
-    RecordShaderCreate(kApi_8232D5C8, State().ps_stats, base, ctx.r3.u32,
-                       static_cast<uint32_t>(ctx.lr));
-  }
-  __imp__sub_8232D5C8(ctx, base);
 }
 
 // D3DXCompileShader (0x827D5EF8)

@@ -1,7 +1,7 @@
 From bd94bda0887acb368f86c681c0b181642fb6657c Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 14:08:40 +0900
-Subject: [PATCH 01/13] Fix crashes and rendering bugs found while porting SSX
+Subject: [PATCH 01/14] Fix crashes and rendering bugs found while porting SSX
  (2012)
 
 - Input: serialize InputSystem entry points; concurrent guest polling
@@ -649,7 +649,7 @@ index f4e0efd..80d7148 100644
 From 03f07b3cb779aa11714c227ed536047fb19180cf Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 14:52:59 +0900
-Subject: [PATCH 02/13] Add D3D12 GPU time profiler (--d3d12_gpu_profile)
+Subject: [PATCH 02/14] Add D3D12 GPU time profiler (--d3d12_gpu_profile)
 
 Timestamp queries split each submission into guest draws, render target
 ownership transfers, resolves, texture loads and swap, and the totals are
@@ -949,7 +949,7 @@ index abc26d9..fc8ad84 100644
 From 55a9d2cbb85945dc003de875cdd3b3743083ee31 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 15:14:18 +0900
-Subject: [PATCH 03/13] Fix GPU profiler recording timestamps with no query
+Subject: [PATCH 03/14] Fix GPU profiler recording timestamps with no query
  heap when disabled
 
 GpuProfileMark ran at every submission start even with --d3d12_gpu_profile
@@ -981,7 +981,7 @@ index f34a5ba..7bc0e02 100644
 From e9329e90fdc90da14bbdd80f758c3bff788ba258 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 15:51:48 +0900
-Subject: [PATCH 04/13] Add --d3d12_log_texture_loads texture (re)load
+Subject: [PATCH 04/14] Add --d3d12_log_texture_loads texture (re)load
  statistics
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -1078,7 +1078,7 @@ index fc8ad84..b27ddd7 100644
 From a3ab07c3c098dbc0fc9b2af5b4bce1aecd846bdd Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 16:15:17 +0900
-Subject: [PATCH 05/13] Reload only GPU-written slices of 2D array textures
+Subject: [PATCH 05/14] Reload only GPU-written slices of 2D array textures
 
 Guest code resolves into one slice of large 2D arrays per frame (SSX: a
 128x128x256 snow trail atlas), and the texture cache reloaded the whole
@@ -1340,7 +1340,7 @@ index 76f5600..081feea 100644
 From bcae94cf46283b366e634901bf309daf73d3a0e9 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 17:07:55 +0900
-Subject: [PATCH 06/13] Split GPU profiler texture loads into array/large/other
+Subject: [PATCH 06/14] Split GPU profiler texture loads into array/large/other
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -1422,7 +1422,7 @@ index c9489a4..719cee5 100644
 From 6b351a6a602c5ebd136f39f3324df7d95e7a868e Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 17:27:42 +0900
-Subject: [PATCH 07/13] Partial reloads for tiled 3D textures in groups of 8
+Subject: [PATCH 07/14] Partial reloads for tiled 3D textures in groups of 8
  slices
 
 SSX's snow trail texture is a tiled 128x128x256 volume, not a 2D array, so
@@ -1588,7 +1588,7 @@ index 081feea..729bdbb 100644
 From b8229f8e03af8888a232f4904df448b9b5572a71 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 22:07:24 +0900
-Subject: [PATCH 08/13] Use RB_COPY_SURFACE_SLICE height for volume resolves
+Subject: [PATCH 08/14] Use RB_COPY_SURFACE_SLICE height for volume resolves
  (from xenia-canary)
 
 For resolves into 3D textures, D3D writes pitch * level height to
@@ -1655,7 +1655,7 @@ index 305380e..1c2cc1b 100644
 From 5f79de941cdd04e262fbbd81c40a12e2c6260ad2 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 22:20:23 +0900
-Subject: [PATCH 09/13] GPU profiler: split guest draws by render target MSAA
+Subject: [PATCH 09/14] GPU profiler: split guest draws by render target MSAA
  sample count
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -1737,7 +1737,7 @@ index 1523eb6..acadd7b 100644
 From e9de3eacda2db238269ed161ef4180d797d3704e Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Tue, 6 Oct 2026 21:03:03 +0900
-Subject: [PATCH 10/13] Vulkan: fix 8_8_8_8_GAMMA transfer direction; add
+Subject: [PATCH 10/14] Vulkan: fix 8_8_8_8_GAMMA transfer direction; add
  --gpu_backend
 
 - Vulkan render target cache: the 8_8_8_8 <-> 8_8_8_8_GAMMA ownership
@@ -1806,7 +1806,7 @@ index b94fe9e..6e9aae4 100644
 From 573e75d583ebde8bd2b5a3f883cdd86557697f0a Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Mon, 12 Oct 2026 18:00:25 +0900
-Subject: [PATCH 11/13] Vulkan: fix texture exponent bias and
+Subject: [PATCH 11/14] Vulkan: fix texture exponent bias and
  depth-to-stencil-bit transfers
 
 - SPIR-V translator: the texture fetch result exponent bias was read from
@@ -2029,7 +2029,7 @@ index 914b311..b17002b 100644
 From 57a178d9410e348373e37718b4b250f76d507411 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Mon, 12 Oct 2026 18:57:06 +0900
-Subject: [PATCH 12/13] Vulkan: partial texture reloads, skip zero stencil
+Subject: [PATCH 12/14] Vulkan: partial texture reloads, skip zero stencil
  transfers, F11 capture
 
 - Port the partial base reloads of GPU-written 2D array slices and tiled 3D
@@ -2365,7 +2365,7 @@ index ecbd940..32ab79c 100644
 From e44c0d0cdc0d5f13799a00503da431106215e3fb Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Mon, 12 Oct 2026 19:25:04 +0900
-Subject: [PATCH 13/13] Vulkan: no RenderDoc capture code on macOS (API header
+Subject: [PATCH 13/14] Vulkan: no RenderDoc capture code on macOS (API header
  not included there)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -2393,6 +2393,1878 @@ index b42a789..b08d071 100644
  
    bool skip_present_due_async_placeholder = REXCVAR_GET(async_shader_compilation) &&
                                              REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
+-- 
+2.55.0.windows.3
+
+
+From 2b1704355b55d6c04d1c3f9d1c469a44a8608c0d Mon Sep 17 00:00:00 2001
+From: "PM.RAZOR" <hslee1659@naver.com>
+Date: Sun, 29 Nov 2026 22:52:14 +0900
+Subject: [PATCH 14/14] Build shader translation as a static library
+ (rexshader)
+
+---
+ cmake/rexglue_install.cmake                   |  18 +-
+ include/rex/graphics/flags.h                  |   4 +-
+ .../graphics/pipeline/render_target/cache.h   |  36 +-
+ .../pipeline/render_target/psi_format_flags.h |  55 +++
+ include/rex/graphics/pipeline/texture/cache.h |  99 +---
+ .../pipeline/texture/load_shader_info.h       | 191 ++++++++
+ include/rex/graphics/shader_flags.h           |  22 +
+ include/rex/graphics/vulkan/texture_cache.h   |  53 +--
+ .../graphics/vulkan/texture_format_table.h    | 421 ++++++++++++++++++
+ src/graphics/CMakeLists.txt                   |  94 +++-
+ src/graphics/flags.cpp                        |   1 -
+ .../pipeline/shader/spirv_translator_rb.cpp   |  50 +--
+ src/graphics/pipeline/shader/translator.cpp   |   2 +-
+ src/graphics/pipeline/texture/cache.cpp       |  77 ----
+ src/graphics/util/draw.cpp                    |  12 +-
+ src/graphics/vulkan/texture_cache.cpp         | 326 --------------
+ src/graphics/xenos.cpp                        |   9 +
+ 17 files changed, 857 insertions(+), 613 deletions(-)
+ create mode 100644 include/rex/graphics/pipeline/render_target/psi_format_flags.h
+ create mode 100644 include/rex/graphics/pipeline/texture/load_shader_info.h
+ create mode 100644 include/rex/graphics/shader_flags.h
+ create mode 100644 include/rex/graphics/vulkan/texture_format_table.h
+
+diff --git a/cmake/rexglue_install.cmake b/cmake/rexglue_install.cmake
+index d9a64eb..8349b2c 100644
+--- a/cmake/rexglue_install.cmake
++++ b/cmake/rexglue_install.cmake
+@@ -7,6 +7,7 @@ set_target_properties(rexui PROPERTIES EXPORT_NAME ui)
+ set_target_properties(rexinput PROPERTIES EXPORT_NAME input)
+ set_target_properties(rexaudio PROPERTIES EXPORT_NAME audio)
+ set_target_properties(rexruntime PROPERTIES EXPORT_NAME runtime)
++set_target_properties(rexshader PROPERTIES EXPORT_NAME shader)
+ set_target_properties(rexcodegen PROPERTIES EXPORT_NAME codegen)
+ 
+ include(${CMAKE_CURRENT_LIST_DIR}/rexglue_helpers.cmake)
+@@ -14,6 +15,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/rexglue_helpers.cmake)
+ # Build install target list dynamically based on backend options
+ set(REXGLUE_INSTALL_TARGETS
+     rexruntime
++    rexshader
+     rexgpu-xenos
+     disruptorplus renderdoc simde tomlplusplus
+     aes128 mspack o1heap disasm xxhash
+@@ -112,13 +114,27 @@ install(FILES
+     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+ )
+ 
+-# Install SPIRV-Tools headers (only the public API, not opt/linker)
++# Install SPIRV-Tools, glslang SPIRV, and precompiled Vulkan SPIR-V shader headers
+ if(REXGLUE_USE_VULKAN)
+     install(FILES
+         thirdparty/spirv-tools/include/spirv-tools/libspirv.h
+         thirdparty/spirv-tools/include/spirv-tools/libspirv.hpp
+         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/spirv-tools
+     )
++    file(GLOB _rex_glslang_spirv_headers CONFIGURE_DEPENDS
++        "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/glslang/SPIRV/*.h"
++        "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/glslang/SPIRV/*.hpp"
++    )
++    install(FILES ${_rex_glslang_spirv_headers}
++        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/SPIRV
++    )
++    file(GLOB _rex_vulkan_spirv_shader_headers CONFIGURE_DEPENDS
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/shaders/vulkan_spirv/texture_load_*_cs.h"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/shaders/vulkan_spirv/apply_gamma_*_cs.h"
++    )
++    install(FILES ${_rex_vulkan_spirv_shader_headers}
++        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/rex/graphics/shaders/vulkan_spirv
++    )
+ endif()
+ 
+ # Install the entry point source and ReXApp for SDK consumers
+diff --git a/include/rex/graphics/flags.h b/include/rex/graphics/flags.h
+index 2cf24c4..4b05ad2 100644
+--- a/include/rex/graphics/flags.h
++++ b/include/rex/graphics/flags.h
+@@ -12,18 +12,17 @@
+ #pragma once
+ 
+ #include <rex/cvar.h>
++#include <rex/graphics/shader_flags.h>
+ 
+ // GPU Core
+ REXCVAR_DECLARE(bool, vsync);
+ REXCVAR_DECLARE(bool, clear_memory_page_state);
+-REXCVAR_DECLARE(bool, half_pixel_offset);
+ REXCVAR_DECLARE(bool, async_shader_compilation);
+ 
+ // GPU Resolution / Readback / Queries
+ REXCVAR_DECLARE(int32_t, resolution_scale);
+ REXCVAR_DECLARE(int32_t, draw_resolution_scale_x);
+ REXCVAR_DECLARE(int32_t, draw_resolution_scale_y);
+-REXCVAR_DECLARE(bool, resolve_resolution_scale_fill_half_pixel_offset);
+ REXCVAR_DECLARE(bool, draw_resolution_scaled_texture_offsets);
+ REXCVAR_DECLARE(std::string, readback_resolve);
+ REXCVAR_DECLARE(bool, readback_resolve_half_pixel_offset);
+@@ -71,7 +70,6 @@ bool IsGpuDebugMarkersEnabled();
+ REXCVAR_DECLARE(bool, use_fuzzy_alpha_epsilon);
+ 
+ // GPU Shader Translation
+-REXCVAR_DECLARE(std::string, dump_shaders);
+ REXCVAR_DECLARE(std::string, swap_post_effect);
+ 
+ #if REX_HAS_VULKAN
+diff --git a/include/rex/graphics/pipeline/render_target/cache.h b/include/rex/graphics/pipeline/render_target/cache.h
+index 3bbd52e..18a4fe0 100644
+--- a/include/rex/graphics/pipeline/render_target/cache.h
++++ b/include/rex/graphics/pipeline/render_target/cache.h
+@@ -21,6 +21,7 @@
+ #include <fmt/format.h>
+ 
+ #include <rex/assert.h>
++#include <rex/graphics/pipeline/render_target/psi_format_flags.h>
+ #include <rex/graphics/pipeline/shader/shader.h>
+ #include <rex/graphics/register_file.h>
+ #include <rex/graphics/registers.h>
+@@ -85,35 +86,20 @@ class RenderTargetCache {
+ 
+   // Appended to the format in the format constant via bitwise OR.
+   enum : uint32_t {
+-    kPSIColorFormatFlag_64bpp_Shift = xenos::kColorRenderTargetFormatBits,
++    kPSIColorFormatFlag_64bpp_Shift = render_target::kPSIColorFormatFlag_64bpp_Shift,
+     // Requires clamping of blending sources and factors.
+-    kPSIColorFormatFlag_FixedPointColor_Shift,
+-    kPSIColorFormatFlag_FixedPointAlpha_Shift,
+-
+-    kPSIColorFormatFlag_64bpp = uint32_t(1) << kPSIColorFormatFlag_64bpp_Shift,
+-    kPSIColorFormatFlag_FixedPointColor = uint32_t(1) << kPSIColorFormatFlag_FixedPointColor_Shift,
+-    kPSIColorFormatFlag_FixedPointAlpha = uint32_t(1) << kPSIColorFormatFlag_FixedPointAlpha_Shift,
++    kPSIColorFormatFlag_FixedPointColor_Shift =
++        render_target::kPSIColorFormatFlag_FixedPointColor_Shift,
++    kPSIColorFormatFlag_FixedPointAlpha_Shift =
++        render_target::kPSIColorFormatFlag_FixedPointAlpha_Shift,
++
++    kPSIColorFormatFlag_64bpp = render_target::kPSIColorFormatFlag_64bpp,
++    kPSIColorFormatFlag_FixedPointColor = render_target::kPSIColorFormatFlag_FixedPointColor,
++    kPSIColorFormatFlag_FixedPointAlpha = render_target::kPSIColorFormatFlag_FixedPointAlpha,
+   };
+ 
+   static constexpr uint32_t AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat format) {
+-    uint32_t format_flags = uint32_t(format);
+-    if (format == xenos::ColorRenderTargetFormat::k_16_16_16_16 ||
+-        format == xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT ||
+-        format == xenos::ColorRenderTargetFormat::k_32_32_FLOAT) {
+-      format_flags |= kPSIColorFormatFlag_64bpp;
+-    }
+-    if (format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
+-        format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA ||
+-        format == xenos::ColorRenderTargetFormat::k_2_10_10_10 ||
+-        format == xenos::ColorRenderTargetFormat::k_16_16 ||
+-        format == xenos::ColorRenderTargetFormat::k_16_16_16_16 ||
+-        format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10) {
+-      format_flags |= kPSIColorFormatFlag_FixedPointColor | kPSIColorFormatFlag_FixedPointAlpha;
+-    } else if (format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT ||
+-               format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) {
+-      format_flags |= kPSIColorFormatFlag_FixedPointAlpha;
+-    }
+-    return format_flags;
++    return render_target::AddPSIColorFormatFlags(format);
+   }
+ 
+   static void GetPSIColorFormatInfo(xenos::ColorRenderTargetFormat format, uint32_t write_mask,
+diff --git a/include/rex/graphics/pipeline/render_target/psi_format_flags.h b/include/rex/graphics/pipeline/render_target/psi_format_flags.h
+new file mode 100644
+index 0000000..a45b00e
+--- /dev/null
++++ b/include/rex/graphics/pipeline/render_target/psi_format_flags.h
+@@ -0,0 +1,55 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2022 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ *
++ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
++ */
++
++#pragma once
++
++#include <cstdint>
++
++#include <rex/graphics/xenos.h>
++
++namespace rex::graphics::render_target {
++
++// Pixel shader interlock implementation helpers.
++
++// Appended to the format in the format constant via bitwise OR.
++enum : uint32_t {
++  kPSIColorFormatFlag_64bpp_Shift = xenos::kColorRenderTargetFormatBits,
++  // Requires clamping of blending sources and factors.
++  kPSIColorFormatFlag_FixedPointColor_Shift,
++  kPSIColorFormatFlag_FixedPointAlpha_Shift,
++
++  kPSIColorFormatFlag_64bpp = uint32_t(1) << kPSIColorFormatFlag_64bpp_Shift,
++  kPSIColorFormatFlag_FixedPointColor = uint32_t(1) << kPSIColorFormatFlag_FixedPointColor_Shift,
++  kPSIColorFormatFlag_FixedPointAlpha = uint32_t(1) << kPSIColorFormatFlag_FixedPointAlpha_Shift,
++};
++
++inline constexpr uint32_t AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat format) {
++  uint32_t format_flags = uint32_t(format);
++  if (format == xenos::ColorRenderTargetFormat::k_16_16_16_16 ||
++      format == xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT ||
++      format == xenos::ColorRenderTargetFormat::k_32_32_FLOAT) {
++    format_flags |= kPSIColorFormatFlag_64bpp;
++  }
++  if (format == xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
++      format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA ||
++      format == xenos::ColorRenderTargetFormat::k_2_10_10_10 ||
++      format == xenos::ColorRenderTargetFormat::k_16_16 ||
++      format == xenos::ColorRenderTargetFormat::k_16_16_16_16 ||
++      format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10) {
++    format_flags |= kPSIColorFormatFlag_FixedPointColor | kPSIColorFormatFlag_FixedPointAlpha;
++  } else if (format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT ||
++             format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) {
++    format_flags |= kPSIColorFormatFlag_FixedPointAlpha;
++  }
++  return format_flags;
++}
++
++}  // namespace rex::graphics::render_target
+diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
+index 7045182..2a9414b 100644
+--- a/include/rex/graphics/pipeline/texture/cache.h
++++ b/include/rex/graphics/pipeline/texture/cache.h
+@@ -19,6 +19,7 @@
+ #include <vector>
+ 
+ #include <rex/assert.h>
++#include <rex/graphics/pipeline/texture/load_shader_info.h>
+ #include <rex/graphics/pipeline/texture/util.h>
+ #include <rex/graphics/register_file.h>
+ #include <rex/graphics/shared_memory.h>
+@@ -375,94 +376,17 @@ class TextureCache {
+   // loads / stores, for 8bpp and 16bpp+ respectively, can be used for untiling
+   // regardless of the resolution scale).
+ 
+-  struct LoadConstants {
+-    uint32_t is_tiled_3d_endian_scale;
+-    // Base offset in bytes, resolution-scaled.
+-    uint32_t guest_offset;
+-    // For tiled textures - row pitch in blocks, aligned to 32, unscaled.
+-    // For linear textures - row pitch in bytes.
+-    uint32_t guest_pitch_aligned;
+-    // For 3D textures only (ignored otherwise) - aligned to 32, unscaled.
+-    uint32_t guest_z_stride_block_rows_aligned;
++  using LoadConstants = texture_load::LoadConstants;
+ 
+-    // - std140 vector boundary -
++  static constexpr uint32_t kLoadGuestXThreadsPerGroupLog2 =
++      texture_load::kLoadGuestXThreadsPerGroupLog2;
++  static constexpr uint32_t kLoadGuestYBlocksPerGroupLog2 =
++      texture_load::kLoadGuestYBlocksPerGroupLog2;
+ 
+-    // If this is a packed mip tail, this is aligned to tile dimensions.
+-    // Resolution-scaled.
+-    uint32_t size_blocks[3];
+-    // Base offset in bytes.
+-    uint32_t host_offset;
++  using LoadShaderIndex = texture_load::LoadShaderIndex;
++  using enum LoadShaderIndex;
+ 
+-    // - std140 vector boundary -
+-
+-    uint32_t host_pitch;
+-    uint32_t height_texels;
+-  };
+-
+-  static constexpr uint32_t kLoadGuestXThreadsPerGroupLog2 = 2;
+-  static constexpr uint32_t kLoadGuestYBlocksPerGroupLog2 = 5;
+-
+-  enum LoadShaderIndex {
+-    kLoadShaderIndex8bpb,
+-    kLoadShaderIndex16bpb,
+-    kLoadShaderIndex32bpb,
+-    kLoadShaderIndex64bpb,
+-    kLoadShaderIndex128bpb,
+-    kLoadShaderIndexR5G5B5A1ToB5G5R5A1,
+-    kLoadShaderIndexR5G6B5ToB5G6R5,
+-    kLoadShaderIndexR5G6B5ToRGBA8,
+-    kLoadShaderIndexR5G5B6ToB5G6R5WithRBGASwizzle,
+-    kLoadShaderIndexRGBA4ToBGRA4,
+-    kLoadShaderIndexRGBA4ToARGB4,
+-    kLoadShaderIndexRGBA4ToRGBA8,
+-    kLoadShaderIndexGBGR8ToGRGB8,
+-    kLoadShaderIndexGBGR8ToRGB8,
+-    kLoadShaderIndexBGRG8ToRGBG8,
+-    kLoadShaderIndexBGRG8ToRGB8,
+-    kLoadShaderIndexR10G11B11ToRGBA16,
+-    kLoadShaderIndexR10G11B11ToRGBA16SNorm,
+-    kLoadShaderIndexR11G11B10ToRGBA16,
+-    kLoadShaderIndexR11G11B10ToRGBA16SNorm,
+-    kLoadShaderIndexR16UNormToFloat,
+-    kLoadShaderIndexR16SNormToFloat,
+-    kLoadShaderIndexRG16UNormToFloat,
+-    kLoadShaderIndexRG16SNormToFloat,
+-    kLoadShaderIndexRGBA16UNormToFloat,
+-    kLoadShaderIndexRGBA16SNormToFloat,
+-    kLoadShaderIndexDXT1ToRGBA8,
+-    kLoadShaderIndexDXT3ToRGBA8,
+-    kLoadShaderIndexDXT5ToRGBA8,
+-    kLoadShaderIndexDXNToRG8,
+-    kLoadShaderIndexDXT3A,
+-    kLoadShaderIndexDXT3AAs1111ToBGRA4,
+-    kLoadShaderIndexDXT3AAs1111ToARGB4,
+-    kLoadShaderIndexDXT5AToR8,
+-    kLoadShaderIndexCTX1,
+-    kLoadShaderIndexDepthUnorm,
+-    kLoadShaderIndexDepthFloat,
+-
+-    kLoadShaderCount,
+-    kLoadShaderIndexUnknown = kLoadShaderCount,
+-  };
+-
+-  struct LoadShaderInfo {
+-    // Log2 of the sizes, in bytes, of the elements in the source (guest) and
+-    // the destination (host) buffer bindings accessed by the copying shader,
+-    // since the shader may copy multiple blocks per one invocation.
+-    uint32_t source_bpe_log2;
+-    uint32_t dest_bpe_log2;
+-    // Number of bytes in a host resolution-scaled block (corresponding to a
+-    // guest block if not decompressing, or a host texel if decompressing)
+-    // written by the shader.
+-    uint32_t bytes_per_host_block;
+-    // Log2 of the number of guest resolution-scaled blocks along the X axis
+-    // loaded by a single thread shader group.
+-    uint32_t guest_x_blocks_per_thread_log2;
+-
+-    uint32_t GetGuestXBlocksPerGroupLog2() const {
+-      return kLoadGuestXThreadsPerGroupLog2 + guest_x_blocks_per_thread_log2;
+-    }
+-  };
++  using LoadShaderInfo = texture_load::LoadShaderInfo;
+ 
+   static constexpr uint8_t kSwizzledSignsUnsigned =
+       uint8_t(xenos::TextureSign::kUnsigned) * uint8_t(0b01010101);
+@@ -534,8 +458,7 @@ class TextureCache {
+   Texture* FindOrCreateTexture(TextureKey key);
+ 
+   static const LoadShaderInfo& GetLoadShaderInfo(LoadShaderIndex load_shader_index) {
+-    assert_true(load_shader_index < kLoadShaderCount);
+-    return load_shader_info_[load_shader_index];
++    return texture_load::GetLoadShaderInfo(load_shader_index);
+   }
+   bool LoadTextureData(Texture& texture);
+   // Writes the texture data (for base, mips or both - but not neither) from the
+@@ -602,8 +525,6 @@ class TextureCache {
+   uint32_t draw_resolution_scale_x_;
+   uint32_t draw_resolution_scale_y_;
+ 
+-  static const LoadShaderInfo load_shader_info_[kLoadShaderCount];
+-
+   rex::thread::global_critical_region global_critical_region_;
+   // Bit vector storing whether each 4 KB physical memory page contains scaled
+   // resolve data. uint32_t rather than uint64_t because parts of it can be sent
+diff --git a/include/rex/graphics/pipeline/texture/load_shader_info.h b/include/rex/graphics/pipeline/texture/load_shader_info.h
+new file mode 100644
+index 0000000..db0f419
+--- /dev/null
++++ b/include/rex/graphics/pipeline/texture/load_shader_info.h
+@@ -0,0 +1,191 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2022 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ *
++ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
++ */
++
++#pragma once
++
++#include <cstdint>
++
++#include <rex/assert.h>
++
++namespace rex::graphics::texture_load {
++
++struct LoadConstants {
++  uint32_t is_tiled_3d_endian_scale;
++  // Base offset in bytes, resolution-scaled.
++  uint32_t guest_offset;
++  // For tiled textures - row pitch in blocks, aligned to 32, unscaled.
++  // For linear textures - row pitch in bytes.
++  uint32_t guest_pitch_aligned;
++  // For 3D textures only (ignored otherwise) - aligned to 32, unscaled.
++  uint32_t guest_z_stride_block_rows_aligned;
++
++  // - std140 vector boundary -
++
++  // If this is a packed mip tail, this is aligned to tile dimensions.
++  // Resolution-scaled.
++  uint32_t size_blocks[3];
++  // Base offset in bytes.
++  uint32_t host_offset;
++
++  // - std140 vector boundary -
++
++  uint32_t host_pitch;
++  uint32_t height_texels;
++};
++
++inline constexpr uint32_t kLoadGuestXThreadsPerGroupLog2 = 2;
++inline constexpr uint32_t kLoadGuestYBlocksPerGroupLog2 = 5;
++
++enum LoadShaderIndex {
++  kLoadShaderIndex8bpb,
++  kLoadShaderIndex16bpb,
++  kLoadShaderIndex32bpb,
++  kLoadShaderIndex64bpb,
++  kLoadShaderIndex128bpb,
++  kLoadShaderIndexR5G5B5A1ToB5G5R5A1,
++  kLoadShaderIndexR5G6B5ToB5G6R5,
++  kLoadShaderIndexR5G6B5ToRGBA8,
++  kLoadShaderIndexR5G5B6ToB5G6R5WithRBGASwizzle,
++  kLoadShaderIndexRGBA4ToBGRA4,
++  kLoadShaderIndexRGBA4ToARGB4,
++  kLoadShaderIndexRGBA4ToRGBA8,
++  kLoadShaderIndexGBGR8ToGRGB8,
++  kLoadShaderIndexGBGR8ToRGB8,
++  kLoadShaderIndexBGRG8ToRGBG8,
++  kLoadShaderIndexBGRG8ToRGB8,
++  kLoadShaderIndexR10G11B11ToRGBA16,
++  kLoadShaderIndexR10G11B11ToRGBA16SNorm,
++  kLoadShaderIndexR11G11B10ToRGBA16,
++  kLoadShaderIndexR11G11B10ToRGBA16SNorm,
++  kLoadShaderIndexR16UNormToFloat,
++  kLoadShaderIndexR16SNormToFloat,
++  kLoadShaderIndexRG16UNormToFloat,
++  kLoadShaderIndexRG16SNormToFloat,
++  kLoadShaderIndexRGBA16UNormToFloat,
++  kLoadShaderIndexRGBA16SNormToFloat,
++  kLoadShaderIndexDXT1ToRGBA8,
++  kLoadShaderIndexDXT3ToRGBA8,
++  kLoadShaderIndexDXT5ToRGBA8,
++  kLoadShaderIndexDXNToRG8,
++  kLoadShaderIndexDXT3A,
++  kLoadShaderIndexDXT3AAs1111ToBGRA4,
++  kLoadShaderIndexDXT3AAs1111ToARGB4,
++  kLoadShaderIndexDXT5AToR8,
++  kLoadShaderIndexCTX1,
++  kLoadShaderIndexDepthUnorm,
++  kLoadShaderIndexDepthFloat,
++
++  kLoadShaderCount,
++  kLoadShaderIndexUnknown = kLoadShaderCount,
++};
++
++struct LoadShaderInfo {
++  // Log2 of the sizes, in bytes, of the elements in the source (guest) and
++  // the destination (host) buffer bindings accessed by the copying shader,
++  // since the shader may copy multiple blocks per one invocation.
++  uint32_t source_bpe_log2;
++  uint32_t dest_bpe_log2;
++  // Number of bytes in a host resolution-scaled block (corresponding to a
++  // guest block if not decompressing, or a host texel if decompressing)
++  // written by the shader.
++  uint32_t bytes_per_host_block;
++  // Log2 of the number of guest resolution-scaled blocks along the X axis
++  // loaded by a single thread shader group.
++  uint32_t guest_x_blocks_per_thread_log2;
++
++  uint32_t GetGuestXBlocksPerGroupLog2() const {
++    return kLoadGuestXThreadsPerGroupLog2 + guest_x_blocks_per_thread_log2;
++  }
++};
++
++inline constexpr LoadShaderInfo kLoadShaderInfo[kLoadShaderCount] = {
++    // k8bpb
++    {3, 4, 1, 4},
++    // k16bpb
++    {4, 4, 2, 4},
++    // k32bpb
++    {4, 4, 4, 3},
++    // k64bpb
++    {4, 4, 8, 2},
++    // k128bpb
++    {4, 4, 16, 1},
++    // kR5G5B5A1ToB5G5R5A1
++    {4, 4, 2, 4},
++    // kR5G6B5ToB5G6R5
++    {4, 4, 2, 4},
++    // kR5G6B5ToRGBA8
++    {4, 4, 4, 4},
++    // kR5G5B6ToB5G6R5WithRBGASwizzle
++    {4, 4, 2, 4},
++    // kRGBA4ToBGRA4
++    {4, 4, 2, 4},
++    // kRGBA4ToARGB4
++    {4, 4, 2, 4},
++    // kRGBA4ToRGBA8
++    {4, 4, 4, 4},
++    // kGBGR8ToGRGB8
++    {4, 4, 4, 3},
++    // kGBGR8ToRGB8
++    {4, 4, 8, 3},
++    // kBGRG8ToRGBG8
++    {4, 4, 4, 3},
++    // kBGRG8ToRGB8
++    {4, 4, 8, 3},
++    // kR10G11B11ToRGBA16
++    {4, 4, 8, 3},
++    // kR10G11B11ToRGBA16SNorm
++    {4, 4, 8, 3},
++    // kR11G11B10ToRGBA16
++    {4, 4, 8, 3},
++    // kR11G11B10ToRGBA16SNorm
++    {4, 4, 8, 3},
++    // kR16UNormToFloat
++    {4, 4, 2, 4},
++    // kR16SNormToFloat
++    {4, 4, 2, 4},
++    // kRG16UNormToFloat
++    {4, 4, 4, 3},
++    // kRG16SNormToFloat
++    {4, 4, 4, 3},
++    // kRGBA16UNormToFloat
++    {4, 4, 8, 2},
++    // kRGBA16SNormToFloat
++    {4, 4, 8, 2},
++    // kDXT1ToRGBA8
++    {4, 4, 4, 2},
++    // kDXT3ToRGBA8
++    {4, 4, 4, 1},
++    // kDXT5ToRGBA8
++    {4, 4, 4, 1},
++    // kDXNToRG8
++    {4, 4, 2, 1},
++    // kDXT3A
++    {4, 4, 1, 2},
++    // kDXT3AAs1111ToBGRA4
++    {4, 4, 2, 2},
++    // kDXT3AAs1111ToARGB4
++    {4, 4, 2, 2},
++    // kDXT5AToR8
++    {4, 4, 1, 2},
++    // kCTX1
++    {4, 4, 2, 2},
++    // kDepthUnorm
++    {4, 4, 4, 3},
++    // kDepthFloat
++    {4, 4, 4, 3},
++};
++
++inline const LoadShaderInfo& GetLoadShaderInfo(LoadShaderIndex load_shader_index) {
++  assert_true(load_shader_index < kLoadShaderCount);
++  return kLoadShaderInfo[load_shader_index];
++}
++
++}  // namespace rex::graphics::texture_load
+diff --git a/include/rex/graphics/shader_flags.h b/include/rex/graphics/shader_flags.h
+new file mode 100644
+index 0000000..41ad483
+--- /dev/null
++++ b/include/rex/graphics/shader_flags.h
+@@ -0,0 +1,22 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2020 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ *
++ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
++ */
++
++#pragma once
++
++#include <string>
++
++#include <rex/cvar.h>
++
++// GPU Core / Shader Translation / Draw Utility CVars shared with rexshader
++REXCVAR_DECLARE(bool, half_pixel_offset);
++REXCVAR_DECLARE(bool, log_resolves);
++REXCVAR_DECLARE(bool, resolve_resolution_scale_fill_half_pixel_offset);
++REXCVAR_DECLARE(std::string, dump_shaders);
+diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
+index 04856ee..ddcf0bb 100644
+--- a/include/rex/graphics/vulkan/texture_cache.h
++++ b/include/rex/graphics/vulkan/texture_cache.h
+@@ -19,6 +19,7 @@
+ #include <rex/graphics/pipeline/texture/cache.h>
+ #include <rex/graphics/vulkan/shader.h>
+ #include <rex/graphics/vulkan/shared_memory.h>
++#include <rex/graphics/vulkan/texture_format_table.h>
+ #include <rex/hash.h>
+ #include <rex/ui/vulkan/mem_alloc.h>
+ 
+@@ -158,33 +159,8 @@ class VulkanTextureCache final : public TextureCache {
+     kLoadDescriptorSetCount,
+   };
+ 
+-  struct HostFormat {
+-    LoadShaderIndex load_shader;
+-    // Do NOT add integer formats to this - they are not filterable, can only be
+-    // read with ImageFetch, not ImageSample! If any game is seen using
+-    // num_format 1 for fixed-point formats (for floating-point, it's normally
+-    // set to 1 though), add a constant buffer containing multipliers for the
+-    // textures and multiplication to the tfetch implementation.
+-    VkFormat format;
+-    // Whether the format is block-compressed on the host (the host block size
+-    // matches the guest format block size in this case), and isn't decompressed
+-    // on load.
+-    bool block_compressed;
+-
+-    // Set up dynamically based on what's supported by the device.
+-    bool linear_filterable;
+-  };
+-
+-  struct HostFormatPair {
+-    HostFormat format_unsigned;
+-    HostFormat format_signed;
+-    // Mapping of Xenos swizzle components to Vulkan format components.
+-    uint32_t swizzle;
+-    // Whether the unsigned and the signed formats are compatible for one image
+-    // and the same image data (on a portability subset device, this should also
+-    // take imageViewFormatReinterpretation into account).
+-    bool unsigned_signed_compatible;
+-  };
++  using HostFormat = TextureHostFormat;
++  using HostFormatPair = TextureHostFormatPair;
+ 
+   class VulkanTexture final : public Texture {
+    public:
+@@ -336,14 +312,21 @@ class VulkanTextureCache final : public TextureCache {
+   // 4096.
+   VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
+ 
+-  static const HostFormatPair kBestHostFormats[64];
+-  static const HostFormatPair kHostFormatGBGRUnaligned;
+-  static const HostFormatPair kHostFormatBGRGUnaligned;
+-  static const HostFormatPair kHostFormatDXT1Unaligned;
+-  static const HostFormatPair kHostFormatDXT2_3Unaligned;
+-  static const HostFormatPair kHostFormatDXT4_5Unaligned;
+-  static const HostFormatPair kHostFormatDXNUnaligned;
+-  static const HostFormatPair kHostFormatDXT5AUnaligned;
++  static constexpr const HostFormatPair (&kBestHostFormats)[64] = kBestTextureHostFormats;
++  static constexpr const HostFormatPair& kHostFormatGBGRUnaligned =
++      kTextureHostFormatGBGRUnaligned;
++  static constexpr const HostFormatPair& kHostFormatBGRGUnaligned =
++      kTextureHostFormatBGRGUnaligned;
++  static constexpr const HostFormatPair& kHostFormatDXT1Unaligned =
++      kTextureHostFormatDXT1Unaligned;
++  static constexpr const HostFormatPair& kHostFormatDXT2_3Unaligned =
++      kTextureHostFormatDXT2_3Unaligned;
++  static constexpr const HostFormatPair& kHostFormatDXT4_5Unaligned =
++      kTextureHostFormatDXT4_5Unaligned;
++  static constexpr const HostFormatPair& kHostFormatDXNUnaligned =
++      kTextureHostFormatDXNUnaligned;
++  static constexpr const HostFormatPair& kHostFormatDXT5AUnaligned =
++      kTextureHostFormatDXT5AUnaligned;
+   HostFormatPair host_formats_[64];
+ 
+   VkPipelineLayout load_pipeline_layout_ = VK_NULL_HANDLE;
+diff --git a/include/rex/graphics/vulkan/texture_format_table.h b/include/rex/graphics/vulkan/texture_format_table.h
+new file mode 100644
+index 0000000..fd625ca
+--- /dev/null
++++ b/include/rex/graphics/vulkan/texture_format_table.h
+@@ -0,0 +1,421 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2022 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ *
++ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
++ */
++
++#pragma once
++
++#include <cstdint>
++
++#include <rex/graphics/pipeline/texture/load_shader_info.h>
++#include <rex/graphics/xenos.h>
++#include <rex/ui/vulkan/api.h>
++
++namespace rex::graphics::vulkan {
++
++struct TextureHostFormat {
++  texture_load::LoadShaderIndex load_shader;
++  // Do NOT add integer formats to this - they are not filterable, can only be
++  // read with ImageFetch, not ImageSample! If any game is seen using
++  // num_format 1 for fixed-point formats (for floating-point, it's normally
++  // set to 1 though), add a constant buffer containing multipliers for the
++  // textures and multiplication to the tfetch implementation.
++  VkFormat format;
++  // Whether the format is block-compressed on the host (the host block size
++  // matches the guest format block size in this case), and isn't decompressed
++  // on load.
++  bool block_compressed;
++
++  // Set up dynamically based on what's supported by the device.
++  bool linear_filterable;
++};
++
++struct TextureHostFormatPair {
++  TextureHostFormat format_unsigned;
++  TextureHostFormat format_signed;
++  // Mapping of Xenos swizzle components to Vulkan format components.
++  uint32_t swizzle;
++  // Whether the unsigned and the signed formats are compatible for one image
++  // and the same image data (on a portability subset device, this should also
++  // take imageViewFormatReinterpretation into account).
++  bool unsigned_signed_compatible;
++};
++
++static_assert(VK_FORMAT_UNDEFINED == VkFormat(0),
++              "Assuming that skipping a VkFormat in an initializer results in "
++              "VK_FORMAT_UNDEFINED");
++
++inline constexpr TextureHostFormatPair kBestTextureHostFormats[64] = {
++    // k_1_REVERSE
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_1
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_8
++    {{texture_load::kLoadShaderIndex8bpb, VK_FORMAT_R8_UNORM},
++     {texture_load::kLoadShaderIndex8bpb, VK_FORMAT_R8_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
++     true},
++    // k_1_5_5_5
++    // Red and blue swapped in the load shader for simplicity.
++    {{texture_load::kLoadShaderIndexR5G5B5A1ToB5G5R5A1, VK_FORMAT_A1R5G5B5_UNORM_PACK16},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_5_6_5
++    // Red and blue swapped in the load shader for simplicity.
++    {{texture_load::kLoadShaderIndexR5G6B5ToB5G6R5, VK_FORMAT_R5G6B5_UNORM_PACK16},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
++    // k_6_5_5
++    // On the host, green bits in blue, blue bits in green.
++    {{texture_load::kLoadShaderIndexR5G5B6ToB5G6R5WithRBGASwizzle, VK_FORMAT_R5G6B5_UNORM_PACK16},
++     {texture_load::kLoadShaderIndexUnknown},
++     XE_GPU_MAKE_TEXTURE_SWIZZLE(R, B, G, G)},
++    // k_8_8_8_8
++    {{texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_UNORM},
++     {texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
++     true},
++    // k_2_10_10_10
++    // Signed 2_10_10_10 is unsupported on D3D12, keep Vulkan behavior aligned.
++    {{texture_load::kLoadShaderIndex32bpb, VK_FORMAT_A2B10G10R10_UNORM_PACK32},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_8_A
++    {{texture_load::kLoadShaderIndex8bpb, VK_FORMAT_R8_UNORM},
++     {texture_load::kLoadShaderIndex8bpb, VK_FORMAT_R8_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
++     true},
++    // k_8_B
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_8_8
++    {{texture_load::kLoadShaderIndex16bpb, VK_FORMAT_R8G8_UNORM},
++     {texture_load::kLoadShaderIndex16bpb, VK_FORMAT_R8G8_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
++     true},
++    // k_Cr_Y1_Cb_Y0_REP
++    // VK_FORMAT_G8B8G8R8_422_UNORM (added in
++    // VK_KHR_sampler_ycbcr_conversion and promoted to Vulkan 1.1) is
++    // optional.
++    // Signed variant is unsupported on D3D12.
++    {{texture_load::kLoadShaderIndex32bpb, VK_FORMAT_G8B8G8R8_422_UNORM, true},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
++    // k_Y1_Cr_Y0_Cb_REP
++    // VK_FORMAT_B8G8R8G8_422_UNORM (added in
++    // VK_KHR_sampler_ycbcr_conversion and promoted to Vulkan 1.1) is
++    // optional.
++    // Signed variant is unsupported on D3D12.
++    {{texture_load::kLoadShaderIndex32bpb, VK_FORMAT_B8G8R8G8_422_UNORM, true},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
++    // k_16_16_EDRAM
++    // Not usable as a texture, also has -32...32 range.
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
++    // k_8_8_8_8_A
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_4_4_4_4
++    // Components swapped in the load shader for simplicity.
++    {{texture_load::kLoadShaderIndexRGBA4ToARGB4, VK_FORMAT_B4G4R4A4_UNORM_PACK16},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_10_11_11
++    // Runtime fallback to float16 may be enabled if normalized RGBA16 host
++    // formats are not linearly filterable.
++    {{texture_load::kLoadShaderIndexR11G11B10ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
++     {texture_load::kLoadShaderIndexR11G11B10ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
++    // k_11_11_10
++    // Runtime fallback to float16 may be enabled if normalized RGBA16 host
++    // formats are not linearly filterable.
++    {{texture_load::kLoadShaderIndexR10G11B11ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
++     {texture_load::kLoadShaderIndexR10G11B11ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
++    // k_DXT1
++    // VK_FORMAT_BC1_RGBA_UNORM_BLOCK is optional.
++    {{texture_load::kLoadShaderIndex64bpb, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, true},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_DXT2_3
++    // VK_FORMAT_BC2_UNORM_BLOCK is optional.
++    {{texture_load::kLoadShaderIndex128bpb, VK_FORMAT_BC2_UNORM_BLOCK, true},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_DXT4_5
++    // VK_FORMAT_BC3_UNORM_BLOCK is optional.
++    {{texture_load::kLoadShaderIndex128bpb, VK_FORMAT_BC3_UNORM_BLOCK, true},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_16_16_16_16_EDRAM
++    // Not usable as a texture, also has -32...32 range.
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_24_8
++    // Keep signed and unsigned sampling on the same R32 float descriptor path
++    // for parity with D3D12.
++    {{texture_load::kLoadShaderIndexDepthUnorm, VK_FORMAT_R32_SFLOAT},
++     {texture_load::kLoadShaderIndexDepthUnorm, VK_FORMAT_R32_SFLOAT},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
++     true},
++    // k_24_8_FLOAT
++    // Keep signed and unsigned sampling on the same R32 float descriptor path
++    // for parity with D3D12.
++    {{texture_load::kLoadShaderIndexDepthFloat, VK_FORMAT_R32_SFLOAT},
++     {texture_load::kLoadShaderIndexDepthFloat, VK_FORMAT_R32_SFLOAT},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
++     true},
++    // k_16
++    // VK_FORMAT_R16_UNORM and VK_FORMAT_R16_SNORM are optional.
++    {{texture_load::kLoadShaderIndex16bpb, VK_FORMAT_R16_UNORM},
++     {texture_load::kLoadShaderIndex16bpb, VK_FORMAT_R16_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
++     true},
++    // k_16_16
++    // VK_FORMAT_R16G16_UNORM and VK_FORMAT_R16G16_SNORM are optional.
++    {{texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R16G16_UNORM},
++     {texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
++     true},
++    // k_16_16_16_16
++    // VK_FORMAT_R16G16B16A16_UNORM and VK_FORMAT_R16G16B16A16_SNORM are
++    // optional.
++    {{texture_load::kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_UNORM},
++     {texture_load::kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
++     true},
++    // k_16_EXPAND
++    {{texture_load::kLoadShaderIndex16bpb, VK_FORMAT_R16_SFLOAT},
++     {texture_load::kLoadShaderIndex16bpb, VK_FORMAT_R16_SFLOAT},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
++     true},
++    // k_16_16_EXPAND
++    {{texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
++     {texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
++     true},
++    // k_16_16_16_16_EXPAND
++    {{texture_load::kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
++     {texture_load::kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
++     true},
++    // k_16_FLOAT
++    {{texture_load::kLoadShaderIndex16bpb, VK_FORMAT_R16_SFLOAT},
++     {texture_load::kLoadShaderIndex16bpb, VK_FORMAT_R16_SFLOAT},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
++     true},
++    // k_16_16_FLOAT
++    {{texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
++     {texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
++     true},
++    // k_16_16_16_16_FLOAT
++    {{texture_load::kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
++     {texture_load::kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
++     true},
++    // k_32
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_32_32
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
++    // k_32_32_32_32
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_32_FLOAT
++    {{texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R32_SFLOAT},
++     {texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R32_SFLOAT},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
++     true},
++    // k_32_32_FLOAT
++    {{texture_load::kLoadShaderIndex64bpb, VK_FORMAT_R32G32_SFLOAT},
++     {texture_load::kLoadShaderIndex64bpb, VK_FORMAT_R32G32_SFLOAT},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
++     true},
++    // k_32_32_32_32_FLOAT
++    {{texture_load::kLoadShaderIndex128bpb, VK_FORMAT_R32G32B32A32_SFLOAT},
++     {texture_load::kLoadShaderIndex128bpb, VK_FORMAT_R32G32B32A32_SFLOAT},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
++     true},
++    // k_32_AS_8
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_32_AS_8_8
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
++    // k_16_MPEG
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_16_16_MPEG
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
++    // k_8_INTERLACED
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_32_AS_8_INTERLACED
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_32_AS_8_8_INTERLACED
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
++    // k_16_INTERLACED
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_16_MPEG_INTERLACED
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_16_16_MPEG_INTERLACED
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
++    // k_DXN
++    // VK_FORMAT_BC5_UNORM_BLOCK is optional.
++    {{texture_load::kLoadShaderIndex128bpb, VK_FORMAT_BC5_UNORM_BLOCK, true},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
++    // k_8_8_8_8_AS_16_16_16_16
++    {{texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_UNORM},
++     {texture_load::kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
++     true},
++    // k_DXT1_AS_16_16_16_16
++    // VK_FORMAT_BC1_RGBA_UNORM_BLOCK is optional.
++    {{texture_load::kLoadShaderIndex64bpb, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, true},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_DXT2_3_AS_16_16_16_16
++    // VK_FORMAT_BC2_UNORM_BLOCK is optional.
++    {{texture_load::kLoadShaderIndex128bpb, VK_FORMAT_BC2_UNORM_BLOCK, true},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_DXT4_5_AS_16_16_16_16
++    // VK_FORMAT_BC3_UNORM_BLOCK is optional.
++    {{texture_load::kLoadShaderIndex128bpb, VK_FORMAT_BC3_UNORM_BLOCK, true},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_2_10_10_10_AS_16_16_16_16
++    // Signed 2_10_10_10 is unsupported on D3D12, keep Vulkan behavior aligned.
++    {{texture_load::kLoadShaderIndex32bpb, VK_FORMAT_A2B10G10R10_UNORM_PACK32},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_10_11_11_AS_16_16_16_16
++    // Runtime fallback to float16 may be enabled if normalized RGBA16 host
++    // formats are not linearly filterable.
++    {{texture_load::kLoadShaderIndexR11G11B10ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
++     {texture_load::kLoadShaderIndexR11G11B10ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
++    // k_11_11_10_AS_16_16_16_16
++    // Runtime fallback to float16 may be enabled if normalized RGBA16 host
++    // formats are not linearly filterable.
++    {{texture_load::kLoadShaderIndexR10G11B11ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
++     {texture_load::kLoadShaderIndexR10G11B11ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
++    // k_32_32_32_FLOAT
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
++    // k_DXT3A
++    {{texture_load::kLoadShaderIndexDXT3A, VK_FORMAT_R8_UNORM},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_DXT5A
++    // VK_FORMAT_BC4_UNORM_BLOCK is optional.
++    {{texture_load::kLoadShaderIndex64bpb, VK_FORMAT_BC4_UNORM_BLOCK, true},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
++    // k_CTX1
++    {{texture_load::kLoadShaderIndexCTX1, VK_FORMAT_R8G8_UNORM},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
++    // k_DXT3A_AS_1_1_1_1
++    {{texture_load::kLoadShaderIndexDXT3AAs1111ToARGB4, VK_FORMAT_B4G4R4A4_UNORM_PACK16},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_8_8_8_8_GAMMA_EDRAM
++    // Not usable as a texture.
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++    // k_2_10_10_10_FLOAT_EDRAM
++    // Not usable as a texture.
++    {{texture_load::kLoadShaderIndexUnknown},
++     {texture_load::kLoadShaderIndexUnknown},
++     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
++};
++
++// Vulkan requires 2x1 (4:2:2) subsampled images to have an even width.
++// Always decompressing them to RGBA8 UNORM for D3D12 parity.
++
++inline constexpr TextureHostFormatPair kTextureHostFormatGBGRUnaligned = {
++    {texture_load::kLoadShaderIndexGBGR8ToRGB8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
++    {texture_load::kLoadShaderIndexUnknown},
++    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB,
++    false};
++
++inline constexpr TextureHostFormatPair kTextureHostFormatBGRGUnaligned = {
++    {texture_load::kLoadShaderIndexBGRG8ToRGB8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
++    {texture_load::kLoadShaderIndexUnknown},
++    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB,
++    false};
++
++// Keep BC unaligned fallback mapping compatible with the D3D12 texture cache
++// decompression mapping.
++inline constexpr TextureHostFormatPair kTextureHostFormatDXT1Unaligned = {
++    {texture_load::kLoadShaderIndexDXT1ToRGBA8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
++    {texture_load::kLoadShaderIndexUnknown},
++    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
++    false};
++
++inline constexpr TextureHostFormatPair kTextureHostFormatDXT2_3Unaligned = {
++    {texture_load::kLoadShaderIndexDXT3ToRGBA8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
++    {texture_load::kLoadShaderIndexUnknown},
++    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
++    false};
++
++inline constexpr TextureHostFormatPair kTextureHostFormatDXT4_5Unaligned = {
++    {texture_load::kLoadShaderIndexDXT5ToRGBA8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
++    {texture_load::kLoadShaderIndexUnknown},
++    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
++    false};
++
++inline constexpr TextureHostFormatPair kTextureHostFormatDXNUnaligned = {
++    {texture_load::kLoadShaderIndexDXNToRG8, VK_FORMAT_R8G8_UNORM, false, true},
++    {texture_load::kLoadShaderIndexUnknown},
++    xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
++    false};
++
++inline constexpr TextureHostFormatPair kTextureHostFormatDXT5AUnaligned = {
++    {texture_load::kLoadShaderIndexDXT5AToR8, VK_FORMAT_R8_UNORM, false, true},
++    {texture_load::kLoadShaderIndexUnknown},
++    xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
++    false};
++
++}  // namespace rex::graphics::vulkan
+diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
+index 0d8f8af..1d66e45 100644
+--- a/src/graphics/CMakeLists.txt
++++ b/src/graphics/CMakeLists.txt
+@@ -1,3 +1,76 @@
++# rexshader: standalone Xenos shader/draw/ucode library shared with consumers
++# Namespace: rex::graphics
++set(REXSHADER_SOURCES
++    format/ucode.cpp
++    register_file.cpp
++    registers.cpp
++    util/draw.cpp
++    pipeline/shader/shader.cpp
++    pipeline/shader/translator.cpp
++    pipeline/shader/translator_disasm.cpp
++)
++
++# SPIR-V shader translation
++set(REXSHADER_SPIRV_SOURCES
++    pipeline/shader/spirv_builder.cpp
++    pipeline/shader/spirv.cpp
++    pipeline/shader/spirv_translator.cpp
++    pipeline/shader/spirv_translator_alu.cpp
++    pipeline/shader/spirv_translator_fetch.cpp
++    pipeline/shader/spirv_translator_memexport.cpp
++    pipeline/shader/spirv_translator_rb.cpp
++)
++
++if(REXGLUE_USE_VULKAN)
++    list(APPEND REXSHADER_SOURCES ${REXSHADER_SPIRV_SOURCES})
++endif()
++
++add_library(rexshader STATIC ${REXSHADER_SOURCES})
++add_library(rex::shader ALIAS rexshader)
++
++set_target_properties(rexshader PROPERTIES
++    EXPORT_NAME shader
++    CXX_VISIBILITY_PRESET hidden
++    VISIBILITY_INLINES_HIDDEN ON
++)
++
++target_include_directories(rexshader PUBLIC
++    $<BUILD_INTERFACE:${REXGLUE_ROOT}/include>
++    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
++)
++
++target_compile_options(rexshader PRIVATE -Wno-unused-variable)
++
++rex_target_pch(rexshader
++    <mutex>
++    <rex/math.h>
++    <rex/memory.h>
++    <rex/graphics/xenos.h>
++    <rex/graphics/registers.h>
++    <rex/graphics/format/ucode.h>
++    <rex/graphics/pipeline/shader/shader.h>
++)
++
++target_link_libraries(rexshader
++    PUBLIC
++        rexruntime
++)
++
++if(REXGLUE_USE_VULKAN)
++    target_link_libraries(rexshader
++        PUBLIC
++            Vulkan::Headers
++            SPIRV
++            renderdoc
++        PRIVATE
++            glslang
++            MachineIndependent
++            GenericCodeGen
++            OSDependent
++            OGLCompiler
++    )
++endif()
++
+ # rexgpu-xenos: Xenos GPU emulation plugin (ported from Xenia)
+ # Namespace: rex::graphics
+ #
+@@ -9,36 +82,18 @@ set(REXGPU_XENOS_SOURCES
+ 
+     # Core GPU types
+     flags.cpp
+-    register_file.cpp
+-    registers.cpp
+-    pipeline/shader/shader.cpp
+-    format/ucode.cpp
+     sampler_info.cpp
+ 
+     # GPU system
+     graphics_system.cpp
+     command_processor.cpp
+     util/draw_extent_estimator.cpp
+-    util/draw.cpp
+     packet_disassembler.cpp
+     primitive_processor.cpp
+     pipeline/render_target/cache.cpp
+     shared_memory.cpp
+     pipeline/texture/cache.cpp
+     pipeline/shader/interpreter.cpp
+-    pipeline/shader/translator.cpp
+-    pipeline/shader/translator_disasm.cpp
+-)
+-
+-# SPIR-V shader translation
+-set(REXGPU_XENOS_SPIRV_SOURCES
+-    pipeline/shader/spirv_builder.cpp
+-    pipeline/shader/spirv.cpp
+-    pipeline/shader/spirv_translator.cpp
+-    pipeline/shader/spirv_translator_alu.cpp
+-    pipeline/shader/spirv_translator_fetch.cpp
+-    pipeline/shader/spirv_translator_memexport.cpp
+-    pipeline/shader/spirv_translator_rb.cpp
+ )
+ 
+ # Vulkan backend
+@@ -86,7 +141,7 @@ if(REXGLUE_USE_D3D12)
+ endif()
+ 
+ if(REXGLUE_USE_VULKAN)
+-    list(APPEND REXGPU_XENOS_SOURCES ${REXGPU_XENOS_SPIRV_SOURCES} ${REXGPU_XENOS_VULKAN_SOURCES})
++    list(APPEND REXGPU_XENOS_SOURCES ${REXGPU_XENOS_VULKAN_SOURCES})
+ endif()
+ 
+ if(REXGLUE_USE_D3D12)
+@@ -135,6 +190,7 @@ endif()
+ # and relinking them would duplicate global state.
+ target_link_libraries(rexgpu-xenos PRIVATE
+     rexruntime
++    rexshader
+     xxHash::xxhash
+ )
+ 
+diff --git a/src/graphics/flags.cpp b/src/graphics/flags.cpp
+index e2983a4..76589ef 100644
+--- a/src/graphics/flags.cpp
++++ b/src/graphics/flags.cpp
+@@ -24,7 +24,6 @@ REXCVAR_DEFINE_BOOL(depth_transfer_not_equal_test, true, "GPU",
+ REXCVAR_DEFINE_BOOL(gamma_render_target_as_unorm16, true, "GPU",
+                     "Use R16G16B16A16_UNORM for gamma render targets (more accurate than sRGB)")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+-REXCVAR_DEFINE_STRING(dump_shaders, "", "GPU", "Path to dump shaders to");
+ REXCVAR_DEFINE_BOOL(use_fuzzy_alpha_epsilon, false, "GPU",
+                     "Use approximate compare for alpha test values to prevent "
+                     "flickering on NVIDIA graphics cards");
+diff --git a/src/graphics/pipeline/shader/spirv_translator_rb.cpp b/src/graphics/pipeline/shader/spirv_translator_rb.cpp
+index 765c141..f8e4cc9 100644
+--- a/src/graphics/pipeline/shader/spirv_translator_rb.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_rb.cpp
+@@ -16,7 +16,7 @@
+ #include <SPIRV/GLSL.std.450.h>
+ 
+ #include <rex/assert.h>
+-#include <rex/graphics/pipeline/render_target/cache.h>
++#include <rex/graphics/pipeline/render_target/psi_format_flags.h>
+ #include <rex/graphics/pipeline/shader/spirv_translator.h>
+ #include <rex/graphics/util/draw.h>
+ #include <rex/math.h>
+@@ -999,7 +999,7 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
+             spv::OpINotEqual, type_bool_,
+             builder_->createBinOp(
+                 spv::OpBitwiseAnd, type_uint_, rt_format_with_flags,
+-                builder_->makeUintConstant(RenderTargetCache::kPSIColorFormatFlag_64bpp)),
++                builder_->makeUintConstant(render_target::kPSIColorFormatFlag_64bpp)),
+             const_uint_0_);
+ 
+         id_vector_temp_.clear();
+@@ -1044,13 +1044,13 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
+               spv::OpINotEqual, type_bool_,
+               builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, rt_format_with_flags,
+                                     builder_->makeUintConstant(
+-                                        RenderTargetCache::kPSIColorFormatFlag_FixedPointColor)),
++                                        render_target::kPSIColorFormatFlag_FixedPointColor)),
+               const_uint_0_);
+           spv::Id rt_alpha_is_fixed_point = builder_->createBinOp(
+               spv::OpINotEqual, type_bool_,
+               builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, rt_format_with_flags,
+                                     builder_->makeUintConstant(
+-                                        RenderTargetCache::kPSIColorFormatFlag_FixedPointAlpha)),
++                                        render_target::kPSIColorFormatFlag_FixedPointAlpha)),
+               const_uint_0_);
+           id_vector_temp_.clear();
+           id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantEdramRTClamp));
+@@ -2303,33 +2303,33 @@ std::array<spv::Id, 2> SpirvShaderTranslator::FSI_ClampAndPackColor(spv::Id colo
+     // Make k_32_FLOAT or k_32_32_FLOAT the default.
+     format_switch_op->addIdOperand(block_format_32_float.getId());
+     format_switch_op->addImmediateOperand(int32_t(
+-        RenderTargetCache::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_8_8_8_8)));
++        render_target::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_8_8_8_8)));
+     format_switch_op->addIdOperand(block_format_8_8_8_8.getId());
+-    format_switch_op->addImmediateOperand(int32_t(RenderTargetCache::AddPSIColorFormatFlags(
++    format_switch_op->addImmediateOperand(int32_t(render_target::AddPSIColorFormatFlags(
+         xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA)));
+     format_switch_op->addIdOperand(block_format_8_8_8_8_gamma.getId());
+     format_switch_op->addImmediateOperand(int32_t(
+-        RenderTargetCache::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_2_10_10_10)));
++        render_target::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_2_10_10_10)));
+     format_switch_op->addIdOperand(block_format_2_10_10_10.getId());
+-    format_switch_op->addImmediateOperand(int32_t(RenderTargetCache::AddPSIColorFormatFlags(
++    format_switch_op->addImmediateOperand(int32_t(render_target::AddPSIColorFormatFlags(
+         xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10)));
+     format_switch_op->addIdOperand(block_format_2_10_10_10.getId());
+-    format_switch_op->addImmediateOperand(int32_t(RenderTargetCache::AddPSIColorFormatFlags(
++    format_switch_op->addImmediateOperand(int32_t(render_target::AddPSIColorFormatFlags(
+         xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT)));
+     format_switch_op->addIdOperand(block_format_2_10_10_10_float.getId());
+-    format_switch_op->addImmediateOperand(int32_t(RenderTargetCache::AddPSIColorFormatFlags(
++    format_switch_op->addImmediateOperand(int32_t(render_target::AddPSIColorFormatFlags(
+         xenos::ColorRenderTargetFormat ::k_2_10_10_10_FLOAT_AS_16_16_16_16)));
+     format_switch_op->addIdOperand(block_format_2_10_10_10_float.getId());
+     format_switch_op->addImmediateOperand(int32_t(
+-        RenderTargetCache::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16)));
++        render_target::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16)));
+     format_switch_op->addIdOperand(block_format_16.getId());
+     format_switch_op->addImmediateOperand(int32_t(
+-        RenderTargetCache::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16_16_16)));
++        render_target::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16_16_16)));
+     format_switch_op->addIdOperand(block_format_16.getId());
+     format_switch_op->addImmediateOperand(int32_t(
+-        RenderTargetCache::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16_FLOAT)));
++        render_target::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16_FLOAT)));
+     format_switch_op->addIdOperand(block_format_16_float.getId());
+-    format_switch_op->addImmediateOperand(int32_t(RenderTargetCache::AddPSIColorFormatFlags(
++    format_switch_op->addImmediateOperand(int32_t(render_target::AddPSIColorFormatFlags(
+         xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT)));
+     format_switch_op->addIdOperand(block_format_16_float.getId());
+     builder_->getBuildPoint()->addInstruction(std::move(format_switch_op));
+@@ -2663,37 +2663,37 @@ std::array<spv::Id, 4> SpirvShaderTranslator::FSI_UnpackColor(std::array<spv::Id
+     // Make k_32_FLOAT the default.
+     format_switch_op->addIdOperand(block_format_32_float.getId());
+     format_switch_op->addImmediateOperand(int32_t(
+-        RenderTargetCache::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_8_8_8_8)));
++        render_target::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_8_8_8_8)));
+     format_switch_op->addIdOperand(block_format_8_8_8_8.getId());
+-    format_switch_op->addImmediateOperand(int32_t(RenderTargetCache::AddPSIColorFormatFlags(
++    format_switch_op->addImmediateOperand(int32_t(render_target::AddPSIColorFormatFlags(
+         xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA)));
+     format_switch_op->addIdOperand(block_format_8_8_8_8_gamma.getId());
+     format_switch_op->addImmediateOperand(int32_t(
+-        RenderTargetCache::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_2_10_10_10)));
++        render_target::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_2_10_10_10)));
+     format_switch_op->addIdOperand(block_format_2_10_10_10.getId());
+-    format_switch_op->addImmediateOperand(int32_t(RenderTargetCache::AddPSIColorFormatFlags(
++    format_switch_op->addImmediateOperand(int32_t(render_target::AddPSIColorFormatFlags(
+         xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10)));
+     format_switch_op->addIdOperand(block_format_2_10_10_10.getId());
+-    format_switch_op->addImmediateOperand(int32_t(RenderTargetCache::AddPSIColorFormatFlags(
++    format_switch_op->addImmediateOperand(int32_t(render_target::AddPSIColorFormatFlags(
+         xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT)));
+     format_switch_op->addIdOperand(block_format_2_10_10_10_float.getId());
+-    format_switch_op->addImmediateOperand(int32_t(RenderTargetCache::AddPSIColorFormatFlags(
++    format_switch_op->addImmediateOperand(int32_t(render_target::AddPSIColorFormatFlags(
+         xenos::ColorRenderTargetFormat ::k_2_10_10_10_FLOAT_AS_16_16_16_16)));
+     format_switch_op->addIdOperand(block_format_2_10_10_10_float.getId());
+     format_switch_op->addImmediateOperand(int32_t(
+-        RenderTargetCache::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16)));
++        render_target::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16)));
+     format_switch_op->addIdOperand(block_format_16_16.getId());
+     format_switch_op->addImmediateOperand(int32_t(
+-        RenderTargetCache::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16_16_16)));
++        render_target::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16_16_16)));
+     format_switch_op->addIdOperand(block_format_16_16_16_16.getId());
+     format_switch_op->addImmediateOperand(int32_t(
+-        RenderTargetCache::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16_FLOAT)));
++        render_target::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_16_16_FLOAT)));
+     format_switch_op->addIdOperand(block_format_16_16_float.getId());
+-    format_switch_op->addImmediateOperand(int32_t(RenderTargetCache::AddPSIColorFormatFlags(
++    format_switch_op->addImmediateOperand(int32_t(render_target::AddPSIColorFormatFlags(
+         xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT)));
+     format_switch_op->addIdOperand(block_format_16_16_16_16_float.getId());
+     format_switch_op->addImmediateOperand(int32_t(
+-        RenderTargetCache::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_32_32_FLOAT)));
++        render_target::AddPSIColorFormatFlags(xenos::ColorRenderTargetFormat::k_32_32_FLOAT)));
+     format_switch_op->addIdOperand(block_format_32_32_float.getId());
+     builder_->getBuildPoint()->addInstruction(std::move(format_switch_op));
+   }
+diff --git a/src/graphics/pipeline/shader/translator.cpp b/src/graphics/pipeline/shader/translator.cpp
+index e472251..ed24697 100644
+--- a/src/graphics/pipeline/shader/translator.cpp
++++ b/src/graphics/pipeline/shader/translator.cpp
+@@ -17,8 +17,8 @@
+ #include <utility>
+ 
+ #include <rex/assert.h>
+-#include <rex/graphics/flags.h>
+ #include <rex/graphics/pipeline/shader/translator.h>
++#include <rex/graphics/shader_flags.h>
+ #include <rex/logging.h>
+ #include <rex/math.h>
+ 
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index fbc13c1..f4c19c3 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -130,83 +130,6 @@ REXCVAR_DEFINE_BOOL(pre_mask_resolve_l2_block, true, "GPU",
+ 
+ namespace rex::graphics {
+ 
+-const TextureCache::LoadShaderInfo TextureCache::load_shader_info_[kLoadShaderCount] = {
+-    // k8bpb
+-    {3, 4, 1, 4},
+-    // k16bpb
+-    {4, 4, 2, 4},
+-    // k32bpb
+-    {4, 4, 4, 3},
+-    // k64bpb
+-    {4, 4, 8, 2},
+-    // k128bpb
+-    {4, 4, 16, 1},
+-    // kR5G5B5A1ToB5G5R5A1
+-    {4, 4, 2, 4},
+-    // kR5G6B5ToB5G6R5
+-    {4, 4, 2, 4},
+-    // kR5G6B5ToRGBA8
+-    {4, 4, 4, 4},
+-    // kR5G5B6ToB5G6R5WithRBGASwizzle
+-    {4, 4, 2, 4},
+-    // kRGBA4ToBGRA4
+-    {4, 4, 2, 4},
+-    // kRGBA4ToARGB4
+-    {4, 4, 2, 4},
+-    // kRGBA4ToRGBA8
+-    {4, 4, 4, 4},
+-    // kGBGR8ToGRGB8
+-    {4, 4, 4, 3},
+-    // kGBGR8ToRGB8
+-    {4, 4, 8, 3},
+-    // kBGRG8ToRGBG8
+-    {4, 4, 4, 3},
+-    // kBGRG8ToRGB8
+-    {4, 4, 8, 3},
+-    // kR10G11B11ToRGBA16
+-    {4, 4, 8, 3},
+-    // kR10G11B11ToRGBA16SNorm
+-    {4, 4, 8, 3},
+-    // kR11G11B10ToRGBA16
+-    {4, 4, 8, 3},
+-    // kR11G11B10ToRGBA16SNorm
+-    {4, 4, 8, 3},
+-    // kR16UNormToFloat
+-    {4, 4, 2, 4},
+-    // kR16SNormToFloat
+-    {4, 4, 2, 4},
+-    // kRG16UNormToFloat
+-    {4, 4, 4, 3},
+-    // kRG16SNormToFloat
+-    {4, 4, 4, 3},
+-    // kRGBA16UNormToFloat
+-    {4, 4, 8, 2},
+-    // kRGBA16SNormToFloat
+-    {4, 4, 8, 2},
+-    // kDXT1ToRGBA8
+-    {4, 4, 4, 2},
+-    // kDXT3ToRGBA8
+-    {4, 4, 4, 1},
+-    // kDXT5ToRGBA8
+-    {4, 4, 4, 1},
+-    // kDXNToRG8
+-    {4, 4, 2, 1},
+-    // kDXT3A
+-    {4, 4, 1, 2},
+-    // kDXT3AAs1111ToBGRA4
+-    {4, 4, 2, 2},
+-    // kDXT3AAs1111ToARGB4
+-    {4, 4, 2, 2},
+-    // kDXT5AToR8
+-    {4, 4, 1, 2},
+-    // kCTX1
+-    {4, 4, 2, 2},
+-    // kDepthUnorm
+-    {4, 4, 4, 3},
+-    // kDepthFloat
+-    {4, 4, 4, 3},
+-};
+-
+ TextureCache::TextureCache(const RegisterFile& register_file, SharedMemory& shared_memory,
+                            uint32_t draw_resolution_scale_x, uint32_t draw_resolution_scale_y)
+     : register_file_(register_file),
+diff --git a/src/graphics/util/draw.cpp b/src/graphics/util/draw.cpp
+index a29f596..bdd4334 100644
+--- a/src/graphics/util/draw.cpp
++++ b/src/graphics/util/draw.cpp
+@@ -15,12 +15,10 @@
+ #include <set>
+ 
+ #include <rex/assert.h>
+-#include <rex/cvar.h>
+-#include <rex/graphics/flags.h>
+-#include <rex/graphics/pipeline/texture/cache.h>
+ #include <rex/graphics/pipeline/texture/info.h>
+ #include <rex/graphics/pipeline/texture/util.h>
+ #include <rex/graphics/registers.h>
++#include <rex/graphics/shader_flags.h>
+ #include <rex/graphics/util/draw.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/logging.h>
+@@ -28,14 +26,6 @@
+ #include <rex/memory.h>
+ #include <rex/ui/graphics_util.h>
+ 
+-REXCVAR_DEFINE_BOOL(half_pixel_offset, true, "GPU", "Enable half pixel offset");
+-REXCVAR_DEFINE_BOOL(log_resolves, false, "GPU",
+-                    "Log each distinct resolve configuration (source format, destination "
+-                    "format, copy shader) once");
+-
+-REXCVAR_DEFINE_BOOL(resolve_resolution_scale_fill_half_pixel_offset, true, "GPU",
+-                    "Fill half pixel offset during resolution scale resolve");
+-
+ // Very prominent in 545407F2.
+ // DEFINE_bool(
+ //     resolve_resolution_scale_fill_half_pixel_offset, true,
+diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
+index 32ab79c..8cc8e0a 100644
+--- a/src/graphics/vulkan/texture_cache.cpp
++++ b/src/graphics/vulkan/texture_cache.cpp
+@@ -107,332 +107,6 @@ const VkClearColorValue kInvalidTextureFetchFallbackColor = {{0.0f, 0.0f, 0.0f,
+ 
+ }  // namespace
+ 
+-static_assert(VK_FORMAT_UNDEFINED == VkFormat(0),
+-              "Assuming that skipping a VkFormat in an initializer results in "
+-              "VK_FORMAT_UNDEFINED");
+-const VulkanTextureCache::HostFormatPair VulkanTextureCache::kBestHostFormats[64] = {
+-    // k_1_REVERSE
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_1
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_8
+-    {{kLoadShaderIndex8bpb, VK_FORMAT_R8_UNORM},
+-     {kLoadShaderIndex8bpb, VK_FORMAT_R8_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
+-     true},
+-    // k_1_5_5_5
+-    // Red and blue swapped in the load shader for simplicity.
+-    {{kLoadShaderIndexR5G5B5A1ToB5G5R5A1, VK_FORMAT_A1R5G5B5_UNORM_PACK16},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_5_6_5
+-    // Red and blue swapped in the load shader for simplicity.
+-    {{kLoadShaderIndexR5G6B5ToB5G6R5, VK_FORMAT_R5G6B5_UNORM_PACK16},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+-    // k_6_5_5
+-    // On the host, green bits in blue, blue bits in green.
+-    {{kLoadShaderIndexR5G5B6ToB5G6R5WithRBGASwizzle, VK_FORMAT_R5G6B5_UNORM_PACK16},
+-     {kLoadShaderIndexUnknown},
+-     XE_GPU_MAKE_TEXTURE_SWIZZLE(R, B, G, G)},
+-    // k_8_8_8_8
+-    {{kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_UNORM},
+-     {kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
+-     true},
+-    // k_2_10_10_10
+-    // Signed 2_10_10_10 is unsupported on D3D12, keep Vulkan behavior aligned.
+-    {{kLoadShaderIndex32bpb, VK_FORMAT_A2B10G10R10_UNORM_PACK32},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_8_A
+-    {{kLoadShaderIndex8bpb, VK_FORMAT_R8_UNORM},
+-     {kLoadShaderIndex8bpb, VK_FORMAT_R8_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
+-     true},
+-    // k_8_B
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_8_8
+-    {{kLoadShaderIndex16bpb, VK_FORMAT_R8G8_UNORM},
+-     {kLoadShaderIndex16bpb, VK_FORMAT_R8G8_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+-     true},
+-    // k_Cr_Y1_Cb_Y0_REP
+-    // VK_FORMAT_G8B8G8R8_422_UNORM (added in
+-    // VK_KHR_sampler_ycbcr_conversion and promoted to Vulkan 1.1) is
+-    // optional.
+-    // Signed variant is unsupported on D3D12.
+-    {{kLoadShaderIndex32bpb, VK_FORMAT_G8B8G8R8_422_UNORM, true},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+-    // k_Y1_Cr_Y0_Cb_REP
+-    // VK_FORMAT_B8G8R8G8_422_UNORM (added in
+-    // VK_KHR_sampler_ycbcr_conversion and promoted to Vulkan 1.1) is
+-    // optional.
+-    // Signed variant is unsupported on D3D12.
+-    {{kLoadShaderIndex32bpb, VK_FORMAT_B8G8R8G8_422_UNORM, true},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+-    // k_16_16_EDRAM
+-    // Not usable as a texture, also has -32...32 range.
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+-    // k_8_8_8_8_A
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_4_4_4_4
+-    // Components swapped in the load shader for simplicity.
+-    {{kLoadShaderIndexRGBA4ToARGB4, VK_FORMAT_B4G4R4A4_UNORM_PACK16},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_10_11_11
+-    // Runtime fallback to float16 may be enabled if normalized RGBA16 host
+-    // formats are not linearly filterable.
+-    {{kLoadShaderIndexR11G11B10ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
+-     {kLoadShaderIndexR11G11B10ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+-    // k_11_11_10
+-    // Runtime fallback to float16 may be enabled if normalized RGBA16 host
+-    // formats are not linearly filterable.
+-    {{kLoadShaderIndexR10G11B11ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
+-     {kLoadShaderIndexR10G11B11ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+-    // k_DXT1
+-    // VK_FORMAT_BC1_RGBA_UNORM_BLOCK is optional.
+-    {{kLoadShaderIndex64bpb, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, true},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_DXT2_3
+-    // VK_FORMAT_BC2_UNORM_BLOCK is optional.
+-    {{kLoadShaderIndex128bpb, VK_FORMAT_BC2_UNORM_BLOCK, true},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_DXT4_5
+-    // VK_FORMAT_BC3_UNORM_BLOCK is optional.
+-    {{kLoadShaderIndex128bpb, VK_FORMAT_BC3_UNORM_BLOCK, true},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_16_16_16_16_EDRAM
+-    // Not usable as a texture, also has -32...32 range.
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_24_8
+-    // Keep signed and unsigned sampling on the same R32 float descriptor path
+-    // for parity with D3D12.
+-    {{kLoadShaderIndexDepthUnorm, VK_FORMAT_R32_SFLOAT},
+-     {kLoadShaderIndexDepthUnorm, VK_FORMAT_R32_SFLOAT},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
+-     true},
+-    // k_24_8_FLOAT
+-    // Keep signed and unsigned sampling on the same R32 float descriptor path
+-    // for parity with D3D12.
+-    {{kLoadShaderIndexDepthFloat, VK_FORMAT_R32_SFLOAT},
+-     {kLoadShaderIndexDepthFloat, VK_FORMAT_R32_SFLOAT},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
+-     true},
+-    // k_16
+-    // VK_FORMAT_R16_UNORM and VK_FORMAT_R16_SNORM are optional.
+-    {{kLoadShaderIndex16bpb, VK_FORMAT_R16_UNORM},
+-     {kLoadShaderIndex16bpb, VK_FORMAT_R16_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
+-     true},
+-    // k_16_16
+-    // VK_FORMAT_R16G16_UNORM and VK_FORMAT_R16G16_SNORM are optional.
+-    {{kLoadShaderIndex32bpb, VK_FORMAT_R16G16_UNORM},
+-     {kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+-     true},
+-    // k_16_16_16_16
+-    // VK_FORMAT_R16G16B16A16_UNORM and VK_FORMAT_R16G16B16A16_SNORM are
+-    // optional.
+-    {{kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_UNORM},
+-     {kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
+-     true},
+-    // k_16_EXPAND
+-    {{kLoadShaderIndex16bpb, VK_FORMAT_R16_SFLOAT},
+-     {kLoadShaderIndex16bpb, VK_FORMAT_R16_SFLOAT},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
+-     true},
+-    // k_16_16_EXPAND
+-    {{kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
+-     {kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+-     true},
+-    // k_16_16_16_16_EXPAND
+-    {{kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
+-     {kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
+-     true},
+-    // k_16_FLOAT
+-    {{kLoadShaderIndex16bpb, VK_FORMAT_R16_SFLOAT},
+-     {kLoadShaderIndex16bpb, VK_FORMAT_R16_SFLOAT},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
+-     true},
+-    // k_16_16_FLOAT
+-    {{kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
+-     {kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+-     true},
+-    // k_16_16_16_16_FLOAT
+-    {{kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
+-     {kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
+-     true},
+-    // k_32
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_32_32
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+-    // k_32_32_32_32
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_32_FLOAT
+-    {{kLoadShaderIndex32bpb, VK_FORMAT_R32_SFLOAT},
+-     {kLoadShaderIndex32bpb, VK_FORMAT_R32_SFLOAT},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
+-     true},
+-    // k_32_32_FLOAT
+-    {{kLoadShaderIndex64bpb, VK_FORMAT_R32G32_SFLOAT},
+-     {kLoadShaderIndex64bpb, VK_FORMAT_R32G32_SFLOAT},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+-     true},
+-    // k_32_32_32_32_FLOAT
+-    {{kLoadShaderIndex128bpb, VK_FORMAT_R32G32B32A32_SFLOAT},
+-     {kLoadShaderIndex128bpb, VK_FORMAT_R32G32B32A32_SFLOAT},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
+-     true},
+-    // k_32_AS_8
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_32_AS_8_8
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+-    // k_16_MPEG
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_16_16_MPEG
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+-    // k_8_INTERLACED
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_32_AS_8_INTERLACED
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_32_AS_8_8_INTERLACED
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+-    // k_16_INTERLACED
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_16_MPEG_INTERLACED
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_16_16_MPEG_INTERLACED
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+-    // k_DXN
+-    // VK_FORMAT_BC5_UNORM_BLOCK is optional.
+-    {{kLoadShaderIndex128bpb, VK_FORMAT_BC5_UNORM_BLOCK, true},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+-    // k_8_8_8_8_AS_16_16_16_16
+-    {{kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_UNORM},
+-     {kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
+-     true},
+-    // k_DXT1_AS_16_16_16_16
+-    // VK_FORMAT_BC1_RGBA_UNORM_BLOCK is optional.
+-    {{kLoadShaderIndex64bpb, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, true},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_DXT2_3_AS_16_16_16_16
+-    // VK_FORMAT_BC2_UNORM_BLOCK is optional.
+-    {{kLoadShaderIndex128bpb, VK_FORMAT_BC2_UNORM_BLOCK, true},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_DXT4_5_AS_16_16_16_16
+-    // VK_FORMAT_BC3_UNORM_BLOCK is optional.
+-    {{kLoadShaderIndex128bpb, VK_FORMAT_BC3_UNORM_BLOCK, true},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_2_10_10_10_AS_16_16_16_16
+-    // Signed 2_10_10_10 is unsupported on D3D12, keep Vulkan behavior aligned.
+-    {{kLoadShaderIndex32bpb, VK_FORMAT_A2B10G10R10_UNORM_PACK32},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_10_11_11_AS_16_16_16_16
+-    // Runtime fallback to float16 may be enabled if normalized RGBA16 host
+-    // formats are not linearly filterable.
+-    {{kLoadShaderIndexR11G11B10ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
+-     {kLoadShaderIndexR11G11B10ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+-    // k_11_11_10_AS_16_16_16_16
+-    // Runtime fallback to float16 may be enabled if normalized RGBA16 host
+-    // formats are not linearly filterable.
+-    {{kLoadShaderIndexR10G11B11ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
+-     {kLoadShaderIndexR10G11B11ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+-    // k_32_32_32_FLOAT
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+-    // k_DXT3A
+-    {{kLoadShaderIndexDXT3A, VK_FORMAT_R8_UNORM},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_DXT5A
+-    // VK_FORMAT_BC4_UNORM_BLOCK is optional.
+-    {{kLoadShaderIndex64bpb, VK_FORMAT_BC4_UNORM_BLOCK, true},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+-    // k_CTX1
+-    {{kLoadShaderIndexCTX1, VK_FORMAT_R8G8_UNORM},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+-    // k_DXT3A_AS_1_1_1_1
+-    {{kLoadShaderIndexDXT3AAs1111ToARGB4, VK_FORMAT_B4G4R4A4_UNORM_PACK16},
+-     {kLoadShaderIndexUnknown},
+-     xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_8_8_8_8_GAMMA_EDRAM
+-    // Not usable as a texture.
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-    // k_2_10_10_10_FLOAT_EDRAM
+-    // Not usable as a texture.
+-    {{kLoadShaderIndexUnknown}, {kLoadShaderIndexUnknown}, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+-};
+-
+-// Vulkan requires 2x1 (4:2:2) subsampled images to have an even width.
+-// Always decompressing them to RGBA8 UNORM for D3D12 parity.
+-
+-const VulkanTextureCache::HostFormatPair VulkanTextureCache::kHostFormatGBGRUnaligned = {
+-    {kLoadShaderIndexGBGR8ToRGB8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
+-    {kLoadShaderIndexUnknown},
+-    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB,
+-    false};
+-
+-const VulkanTextureCache::HostFormatPair VulkanTextureCache::kHostFormatBGRGUnaligned = {
+-    {kLoadShaderIndexBGRG8ToRGB8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
+-    {kLoadShaderIndexUnknown},
+-    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB,
+-    false};
+-
+-// Keep BC unaligned fallback mapping compatible with the D3D12 texture cache
+-// decompression mapping.
+-const VulkanTextureCache::HostFormatPair VulkanTextureCache::kHostFormatDXT1Unaligned = {
+-    {kLoadShaderIndexDXT1ToRGBA8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
+-    {kLoadShaderIndexUnknown},
+-    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
+-    false};
+-
+-const VulkanTextureCache::HostFormatPair VulkanTextureCache::kHostFormatDXT2_3Unaligned = {
+-    {kLoadShaderIndexDXT3ToRGBA8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
+-    {kLoadShaderIndexUnknown},
+-    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
+-    false};
+-
+-const VulkanTextureCache::HostFormatPair VulkanTextureCache::kHostFormatDXT4_5Unaligned = {
+-    {kLoadShaderIndexDXT5ToRGBA8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
+-    {kLoadShaderIndexUnknown},
+-    xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
+-    false};
+-
+-const VulkanTextureCache::HostFormatPair VulkanTextureCache::kHostFormatDXNUnaligned = {
+-    {kLoadShaderIndexDXNToRG8, VK_FORMAT_R8G8_UNORM, false, true},
+-    {kLoadShaderIndexUnknown},
+-    xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+-    false};
+-
+-const VulkanTextureCache::HostFormatPair VulkanTextureCache::kHostFormatDXT5AUnaligned = {
+-    {kLoadShaderIndexDXT5AToR8, VK_FORMAT_R8_UNORM, false, true},
+-    {kLoadShaderIndexUnknown},
+-    xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
+-    false};
+-
+ VulkanTextureCache::~VulkanTextureCache() {
+   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+diff --git a/src/graphics/xenos.cpp b/src/graphics/xenos.cpp
+index ced4721..684067e 100644
+--- a/src/graphics/xenos.cpp
++++ b/src/graphics/xenos.cpp
+@@ -11,10 +11,19 @@
+ 
+ #include <cmath>
+ 
++#include <rex/graphics/shader_flags.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/math.h>
+ #include <rex/memory.h>
+ 
++REXCVAR_DEFINE_BOOL(half_pixel_offset, true, "GPU", "Enable half pixel offset");
++REXCVAR_DEFINE_BOOL(log_resolves, false, "GPU",
++                    "Log each distinct resolve configuration (source format, destination "
++                    "format, copy shader) once");
++REXCVAR_DEFINE_BOOL(resolve_resolution_scale_fill_half_pixel_offset, true, "GPU",
++                    "Fill half pixel offset during resolution scale resolve");
++REXCVAR_DEFINE_STRING(dump_shaders, "", "GPU", "Path to dump shaders to");
++
+ namespace rex::graphics {
+ namespace xenos {
+ 
 -- 
 2.55.0.windows.3
 

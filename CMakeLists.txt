@@ -28,6 +28,14 @@ else()
 endif()
 
 rexglue_setup_target(ssx GPU_PLUGINS xenos)
+target_link_libraries(ssx PRIVATE rex::shader)
+
+# Release builds on Windows emit a PDB (line tables only) so crash offsets in
+# ssx_crash.txt can be symbolized with llvm-symbolizer.
+if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(ssx PRIVATE $<$<CONFIG:Release>:-gline-tables-only -gcodeview>)
+    target_link_options(ssx PRIVATE $<$<CONFIG:Release>:LINKER:/DEBUG>)
+endif()
 
 # rex/ui/renderdoc_api.h (pulled in by rex/ui/vulkan/*.h) includes <renderdoc_app.h>,
 # which the SDK installs under include/renderdoc.

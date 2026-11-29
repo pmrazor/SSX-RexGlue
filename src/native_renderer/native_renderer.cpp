@@ -5,11 +5,18 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
+#include <rex/graphics/format/ucode.h>
+#include <rex/graphics/pipeline/shader/spirv.h>
+#include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 #include <rex/memory/utils.h>
+#include <rex/string/buffer.h>
 #include <rex/ui/vulkan/util.h>
 
 #include "native_renderer/native_graphics_system.h"
@@ -88,6 +95,93 @@ inline uint32_t LoadGuestU32(uint8_t* base, uint32_t addr) noexcept {
 inline void StoreGuestU32(uint8_t* base, uint32_t addr, uint32_t value) noexcept {
   rex::memory::store_and_swap<uint32_t>(rex::memory::GuestPtr(base, addr), value);
 }
+
+bool IsKnownFetchOpcode(rex::graphics::ucode::FetchOpcode opcode) noexcept {
+  using rex::graphics::ucode::FetchOpcode;
+  switch (opcode) {
+    case FetchOpcode::kVertexFetch:
+    case FetchOpcode::kTextureFetch:
+    case FetchOpcode::kGetTextureBorderColorFrac:
+    case FetchOpcode::kGetTextureComputedLod:
+    case FetchOpcode::kGetTextureGradients:
+    case FetchOpcode::kGetTextureWeights:
+    case FetchOpcode::kSetTextureLod:
+    case FetchOpcode::kSetTextureGradientsHorz:
+    case FetchOpcode::kSetTextureGradientsVert:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Structural pre-check of host-endian Xenos microcode before handing it to
+// Shader::AnalyzeUcode, which trusts the control flow program: exec blocks are
+// read without bounds checks, and fetch opcodes outside the known set leave the
+// disassembler with a null opcode name. Mirrors AnalyzeUcode's CF walk.
+// Returns an empty string if the ucode looks safe to analyze.
+std::string ValidateUcodeForAnalysis(const std::vector<uint32_t>& words) {
+  using namespace rex::graphics::ucode;
+  if (words.size() < 3) {
+    return "ucode shorter than one control flow pair (" + std::to_string(words.size()) +
+           " dwords)";
+  }
+  const uint32_t instr_slots = uint32_t(words.size() / 3);
+  uint32_t cf_pair_bound = instr_slots;
+  for (uint32_t i = 0; i < cf_pair_bound; ++i) {
+    ControlFlowInstruction cf_ab[2];
+    UnpackControlFlowInstructions(words.data() + i * 3, cf_ab);
+    for (uint32_t j = 0; j < 2; ++j) {
+      if (IsControlFlowOpcodeExec(cf_ab[j].opcode())) {
+        cf_pair_bound = std::min(cf_pair_bound, cf_ab[j].exec.address());
+      }
+    }
+  }
+  for (uint32_t i = 0; i < cf_pair_bound; ++i) {
+    ControlFlowInstruction cf_ab[2];
+    UnpackControlFlowInstructions(words.data() + i * 3, cf_ab);
+    for (uint32_t j = 0; j < 2; ++j) {
+      const ControlFlowInstruction& cf = cf_ab[j];
+      if (!IsControlFlowOpcodeExec(cf.opcode())) {
+        continue;
+      }
+      // exec, cond_exec and cond_exec_pred share the address/count/sequence layout.
+      const uint32_t address = cf.exec.address();
+      const uint32_t count = cf.exec.count();
+      if (uint64_t(address) + count > instr_slots) {
+        return "CF " + std::to_string(i) + "." + std::to_string(j) + " exec range [" +
+               std::to_string(address) + ", +" + std::to_string(count) +
+               ") exceeds ucode (" + std::to_string(instr_slots) + " instruction slots)";
+      }
+      uint32_t sequence = cf.exec.sequence();
+      for (uint32_t k = 0; k < count; ++k, sequence >>= 2) {
+        if (!(sequence & 0b01)) {
+          continue;  // ALU: every vector/scalar opcode has a table entry.
+        }
+        const auto& fetch =
+            *reinterpret_cast<const FetchInstruction*>(words.data() + (address + k) * 3);
+        if (!IsKnownFetchOpcode(fetch.opcode())) {
+          return "CF " + std::to_string(i) + "." + std::to_string(j) +
+                 " unknown fetch opcode " + std::to_string(uint32_t(fetch.opcode())) +
+                 " at instruction " + std::to_string(address + k);
+        }
+      }
+    }
+  }
+  return {};
+}
+
+uint64_t HashUcodeBytes(const uint8_t* ptr, uint32_t size) noexcept {
+  uint64_t h = 14695981039346656037ull ^ (static_cast<uint64_t>(size) * 0x9E3779B97F4A7C15ull);
+  constexpr uint64_t kPrime = 1099511628211ull;
+  for (uint32_t i = 0; i < size; ++i) {
+    h ^= ptr[i];
+    h *= kPrime;
+  }
+  return h;
+}
+
+constexpr size_t kMaxRecordedShaderTestFailures = 16;
+constexpr uint64_t kMaxDumpedInvalidShaders = 16;
 
 }  // namespace
 
@@ -223,6 +317,17 @@ void NativeRenderer::Shutdown() {
     pending_async_tokens_.clear();
   }
   async_cv_.notify_all();
+
+  {
+    std::lock_guard st_lock(shader_test_mutex_);
+    if (shader_test_spirv_tools_) {
+      shader_test_spirv_tools_->Shutdown();
+      shader_test_spirv_tools_.reset();
+    }
+    shader_test_translator_.reset();
+    shader_test_spirv_tools_ok_ = false;
+    shader_test_initialized_ = false;
+  }
 
   std::lock_guard lock(gpu_mutex_);
   if (!vulkan_device_) {
@@ -779,19 +884,270 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
   swap_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
+void NativeRenderer::OnCreateShaderForTest(bool is_pixel, uint8_t* base, uint32_t func_addr) {
+  const rex::ui::vulkan::VulkanDevice* dev = nullptr;
+  {
+    std::lock_guard gpu_lock(gpu_mutex_);
+    dev = vulkan_device_;
+  }
+
+  std::lock_guard lock(shader_test_mutex_);
+  shader_test_enabled_ = true;
+  if (is_pixel) {
+    ++shader_test_ps_calls_;
+  } else {
+    ++shader_test_vs_calls_;
+  }
+
+  if (!shader_test_initialized_) {
+    shader_test_initialized_ = true;
+    rex::graphics::SpirvShaderTranslator::Features features =
+        dev ? rex::graphics::SpirvShaderTranslator::Features(dev)
+            : rex::graphics::SpirvShaderTranslator::Features(false);
+    shader_test_translator_ = std::make_unique<rex::graphics::SpirvShaderTranslator>(
+        features, /*native_2x_msaa_with_attachments=*/false,
+        /*native_2x_msaa_no_attachments=*/false, /*edram_fragment_shader_interlock=*/false,
+        /*draw_resolution_scale_x=*/1, /*draw_resolution_scale_y=*/1);
+    shader_test_spirv_tools_ = std::make_unique<rex::ui::vulkan::SpirvToolsContext>();
+    shader_test_spirv_tools_ok_ = shader_test_spirv_tools_->Initialize(features.spirv_version);
+    if (!shader_test_spirv_tools_ok_) {
+      shader_test_spirv_tools_.reset();
+    }
+    REXLOG_INFO(
+        "NativeRenderer: Shader translation test initialized (vulkan_device={}, "
+        "spirv_tools_validator={})",
+        dev != nullptr, shader_test_spirv_tools_ok_);
+  }
+
+  auto record_failure = [&](uint64_t hash, uint32_t size_bytes, std::string reason) {
+    if (is_pixel) {
+      ++shader_test_ps_failed_;
+    } else {
+      ++shader_test_vs_failed_;
+    }
+    if (shader_test_failures_.size() < kMaxRecordedShaderTestFailures) {
+      shader_test_failures_.push_back({is_pixel, hash, size_bytes, std::move(reason)});
+    }
+  };
+
+  if (!base || !IsPlausibleGuestAddr(func_addr)) {
+    ++shader_test_bad_headers_;
+    record_failure(0, 0, "null base or invalid pFunction address");
+    return;
+  }
+
+  // Verified from d3d_trace.cpp / sub_8232D9A8:
+  //   +0: flags, +4: ucode_offset (bytes from func_addr), +8: ucode_size (bytes).
+  const uint32_t ucode_offset = LoadGuestU32(base, func_addr + 4u);
+  const uint32_t ucode_size = LoadGuestU32(base, func_addr + 8u);
+  constexpr uint32_t kMaxReasonableBytes = 1u << 20;
+  // The header is at least the 12 bytes read above; the ucode must lie entirely
+  // inside the 32-bit guest address space (no wrap-around).
+  const uint64_t ucode_begin = uint64_t(func_addr) + ucode_offset;
+  if (ucode_offset < 12u || ucode_offset >= kMaxReasonableBytes || ucode_size == 0u ||
+      ucode_size > kMaxReasonableBytes || (ucode_size % 4u) != 0u ||
+      ucode_begin + ucode_size > 0x1'0000'0000ull ||
+      !IsPlausibleGuestAddr(uint32_t(ucode_begin))) {
+    ++shader_test_bad_headers_;
+    record_failure(0, ucode_size,
+                   "invalid shader container header (offset=" + std::to_string(ucode_offset) +
+                       ", size=" + std::to_string(ucode_size) + ")");
+    return;
+  }
+
+  // The ucode blob may start with literal float constants before the control
+  // flow program. +0x18 is the header offset of a program descriptor (used by
+  // sub_8232D8B0 to locate vfetch instructions): desc+0 = program byte offset
+  // within the blob, desc+4 = program byte size. Seen in menu shaders with flags
+  // 0x102A1101: offset 0xC0 (12 vec4 literals). Fall back to the whole blob if
+  // the descriptor doesn't fit.
+  uint32_t program_offset = 0;
+  uint32_t program_size = ucode_size;
+  const uint32_t desc_offset = ucode_offset >= 0x1Cu ? LoadGuestU32(base, func_addr + 0x18u) : 0u;
+  if (desc_offset >= 0x1Cu && uint64_t(desc_offset) + 8u <= ucode_offset) {
+    const uint32_t desc_prog_offset = LoadGuestU32(base, func_addr + desc_offset);
+    const uint32_t desc_prog_size = LoadGuestU32(base, func_addr + desc_offset + 4u);
+    if ((desc_prog_offset % 4u) == 0u && desc_prog_size != 0u && (desc_prog_size % 4u) == 0u &&
+        uint64_t(desc_prog_offset) + desc_prog_size <= ucode_size) {
+      program_offset = desc_prog_offset;
+      program_size = desc_prog_size;
+    } else {
+      ++shader_test_bad_descriptors_;
+    }
+  } else {
+    ++shader_test_bad_descriptors_;
+  }
+
+  const uint8_t* ucode_ptr =
+      rex::memory::GuestPtr<const uint8_t*>(base, uint32_t(ucode_begin + program_offset));
+  const uint64_t hash = HashUcodeBytes(ucode_ptr, program_size);
+  auto& seen = is_pixel ? shader_test_ps_hashes_ : shader_test_vs_hashes_;
+  if (!seen.insert(hash).second) {
+    return;
+  }
+  if (program_offset != 0u) {
+    ++shader_test_literal_prefixed_;
+  }
+
+  // Guest ucode is big-endian; the SDK analyzes host-endian dwords.
+  std::vector<uint32_t> ucode_words(program_size / 4u);
+  rex::memory::copy_and_swap(ucode_words.data(), reinterpret_cast<const uint32_t*>(ucode_ptr),
+                             ucode_words.size());
+
+  // AnalyzeUcode trusts the control flow program; reject malformed microcode here
+  // instead of letting it read out of bounds or crash in the disassembler.
+  if (std::string invalid = ValidateUcodeForAnalysis(ucode_words); !invalid.empty()) {
+    ++shader_test_invalid_ucode_;
+    REXLOG_WARN("NativeRenderer: shader test skipped {} hash=0x{:016X} pFunction=0x{:08X} "
+                "bytes={}: {}",
+                is_pixel ? "PS" : "VS", hash, func_addr, program_size, invalid);
+    // Keep the raw guest container (header + big-endian ucode) for offline
+    // inspection, capped so a bad pattern can't flood the disk.
+    if (shader_test_invalid_ucode_ <= kMaxDumpedInvalidShaders) {
+      char path[64];
+      std::snprintf(path, sizeof(path), "ssx_shader_reject_%s_%016llx.bin",
+                    is_pixel ? "ps" : "vs", static_cast<unsigned long long>(hash));
+      if (std::FILE* f = std::fopen(path, "wb")) {
+        std::fwrite(rex::memory::GuestPtr<const uint8_t*>(base, func_addr), 1,
+                    size_t(ucode_offset) + ucode_size, f);
+        std::fclose(f);
+      }
+    }
+    record_failure(hash, program_size, "invalid ucode: " + std::move(invalid));
+    return;
+  }
+
+  const auto shader_type =
+      is_pixel ? rex::graphics::xenos::ShaderType::kPixel : rex::graphics::xenos::ShaderType::kVertex;
+  rex::graphics::SpirvShader shader(shader_type, hash, ucode_words.data(), ucode_words.size(),
+                                    std::endian::native);
+  rex::string::StringBuffer ucode_disasm_buffer;
+  shader.AnalyzeUcode(ucode_disasm_buffer);
+
+  const uint32_t dyn_regs = shader.GetDynamicAddressableRegisterCount(
+      rex::graphics::xenos::kMaxShaderTempRegisters - 1u);
+  rex::graphics::SpirvShaderTranslator::Modification mod;
+  if (is_pixel) {
+    mod = rex::graphics::SpirvShaderTranslator::Modification(
+        shader_test_translator_->GetDefaultPixelShaderModification(dyn_regs));
+    const uint32_t max_interp = std::min<uint32_t>(
+        shader.uses_register_dynamic_addressing() ? rex::graphics::xenos::kMaxInterpolators
+                                                  : shader.register_static_address_bound(),
+        rex::graphics::xenos::kMaxInterpolators);
+    mod.pixel.interpolator_mask = max_interp ? ((uint32_t(1) << max_interp) - 1u) : 0u;
+  } else {
+    mod = rex::graphics::SpirvShaderTranslator::Modification(
+        shader_test_translator_->GetDefaultVertexShaderModification(dyn_regs));
+    mod.vertex.interpolator_mask = shader.writes_interpolators();
+  }
+
+  rex::graphics::Shader::Translation* translation = shader.GetOrCreateTranslation(mod.value);
+  if (!translation) {
+    record_failure(hash, program_size, "GetOrCreateTranslation returned nullptr");
+    return;
+  }
+
+  const bool translated = shader_test_translator_->TranslateAnalyzedShader(*translation);
+  if (!translated || !translation->is_valid()) {
+    std::string reason;
+    for (const auto& err : translation->errors()) {
+      if (!reason.empty()) {
+        reason += "; ";
+      }
+      reason += err.message;
+    }
+    if (reason.empty()) {
+      reason = "TranslateAnalyzedShader returned false";
+    }
+    record_failure(hash, program_size, std::move(reason));
+    return;
+  }
+
+  const auto& bin = translation->translated_binary();
+  if (bin.size() < 20 || (bin.size() % 4) != 0) {
+    record_failure(hash, program_size,
+                   "unexpected SPIR-V byte size (" + std::to_string(bin.size()) + ")");
+    return;
+  }
+  uint32_t magic = 0;
+  std::memcpy(&magic, bin.data(), sizeof(magic));
+  if (magic != 0x07230203u) {
+    record_failure(hash, program_size, "missing SPIR-V magic word 0x07230203");
+    return;
+  }
+
+  if (shader_test_spirv_tools_ok_ && shader_test_spirv_tools_) {
+    std::vector<uint32_t> spirv_words(bin.size() / 4);
+    std::memcpy(spirv_words.data(), bin.data(), bin.size());
+    std::string val_error;
+    const spv_result_t res =
+        shader_test_spirv_tools_->Validate(spirv_words.data(), spirv_words.size(), &val_error);
+    if (res != SPV_SUCCESS) {
+      if (val_error.empty()) {
+        val_error = "spvValidateBinary failed (" + std::to_string(int(res)) + ")";
+      }
+      record_failure(hash, program_size, std::move(val_error));
+      return;
+    }
+  }
+
+  if (is_pixel) {
+    ++shader_test_ps_ok_;
+  } else {
+    ++shader_test_vs_ok_;
+  }
+}
+
+ShaderTestSnapshot NativeRenderer::GetShaderTestSnapshot() const {
+  std::lock_guard lock(shader_test_mutex_);
+  ShaderTestSnapshot snap;
+  snap.enabled = shader_test_enabled_;
+  snap.spirv_tools_active = shader_test_spirv_tools_ok_;
+  snap.vs_calls = shader_test_vs_calls_;
+  snap.ps_calls = shader_test_ps_calls_;
+  snap.vs_translated_ok = shader_test_vs_ok_;
+  snap.vs_failed = shader_test_vs_failed_;
+  snap.ps_translated_ok = shader_test_ps_ok_;
+  snap.ps_failed = shader_test_ps_failed_;
+  snap.bad_headers = shader_test_bad_headers_;
+  snap.invalid_ucode = shader_test_invalid_ucode_;
+  snap.bad_descriptors = shader_test_bad_descriptors_;
+  snap.literal_prefixed = shader_test_literal_prefixed_;
+  snap.failures = shader_test_failures_;
+  return snap;
+}
+
 void NativeRenderer::LogSummary() const {
   const auto* gs = NativeGraphicsSystem::Instance();
   const uint64_t wptr_writes = gs ? gs->post_init_wptr_writes() : 0;
   const uint64_t vblanks = gs ? gs->vblank_count() : 0;
 
-  std::lock_guard lock(diag_mutex_);
-  REXLOG_INFO(
-      "NativeRenderer summary: swaps={}, vblanks={}, dead_path_hits={}, "
-      "post_init_cp_rb_wptr_writes={}, distinct_SetPredication_r4={}",
-      swap_count_.load(std::memory_order_relaxed), vblanks,
-      dead_path_hits_.load(std::memory_order_relaxed), wptr_writes, predication_r4_counts_.size());
-  for (const auto& [val, count] : predication_r4_counts_) {
-    REXLOG_INFO("  SetPredication r4=0x{:08X}: {} calls", val, count);
+  {
+    std::lock_guard lock(diag_mutex_);
+    REXLOG_INFO(
+        "NativeRenderer summary: swaps={}, vblanks={}, dead_path_hits={}, "
+        "post_init_cp_rb_wptr_writes={}, distinct_SetPredication_r4={}",
+        swap_count_.load(std::memory_order_relaxed), vblanks,
+        dead_path_hits_.load(std::memory_order_relaxed), wptr_writes,
+        predication_r4_counts_.size());
+    for (const auto& [val, count] : predication_r4_counts_) {
+      REXLOG_INFO("  SetPredication r4=0x{:08X}: {} calls", val, count);
+    }
+  }
+
+  const ShaderTestSnapshot st = GetShaderTestSnapshot();
+  if (st.enabled || st.vs_calls > 0 || st.ps_calls > 0) {
+    REXLOG_INFO(
+        "NativeRenderer shader test summary (spirv_tools={}): VS calls={} distinct(ok={}, "
+        "failed={}), PS calls={} distinct(ok={}, failed={}), bad_headers={}, "
+        "invalid_ucode={}, no_program_descriptor={}, literal_prefixed_programs={}",
+        st.spirv_tools_active, st.vs_calls, st.vs_translated_ok, st.vs_failed, st.ps_calls,
+        st.ps_translated_ok, st.ps_failed, st.bad_headers, st.invalid_ucode, st.bad_descriptors,
+        st.literal_prefixed);
+    for (const auto& f : st.failures) {
+      REXLOG_WARN("  shader test failure [{} hash=0x{:016X} bytes={}]: {}",
+                  f.is_pixel ? "PS" : "VS", f.ucode_hash, f.ucode_bytes, f.reason);
+    }
   }
 }
 

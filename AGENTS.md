@@ -23,17 +23,17 @@
 | `src/ssx_app.h` | `SsxApp` (`rex::ReXApp` subclass); wires `NativeGraphicsSystem` in native mode and creates/destroys the FPS overlay |
 | `src/overrides.cpp` | Guest hooks and the `ssx_*` cvars |
 | `src/native_renderer/native_graphics_system.{h,cpp}` | `IGraphicsSystem` implementation for `--ssx_renderer=native` (VulkanPresenter, GPU MMIO `0x7FC80000`, VBlank thread, no Xenos CP) |
-| `src/native_renderer/native_renderer.{h,cpp}` | Native Vulkan D3D9 HLE renderer (host fence timeline, async resource sync, M0 clear output) |
-| `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native` and `--ssx_d3d_trace` |
+| `src/native_renderer/native_renderer.{h,cpp}` | Native Vulkan D3D9 HLE renderer (host fence timeline, async resource sync, M0 clear output, `--ssx_native_shader_test` SPIR-V smoke test via `rex::shader`) |
+| `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native` (including `CreateVertexShader`/`CreatePixelShader` shader test) and `--ssx_d3d_trace` |
 | `src/d3d_trace.h`, `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
 | `src/fps_overlay.h`, `src/frame_stats.h` | ImGui FPS overlay and the guest frame stats it displays |
 | `src/crash_handler.cpp` | Windows crash reporting to `ssx_crash.txt` |
 | `docs/native-renderer.md` | Design document for the native Vulkan D3D9 HLE renderer (architecture, hooks, resources, milestones) |
 | `tools/` | `xexdump/` (XEX image dumper), `find_missing_funcs.py`, `build_datarefs.py`, `check_gotos.py`, scanner outputs (`missing*.txt`, `pruned.txt`) |
-| `patches/rexglue-sdk-ssx-fixes.patch` | SDK fixes, git-format-patch series (13 commits), apply with `git am` |
+| `patches/rexglue-sdk-ssx-fixes.patch` | SDK fixes, git-format-patch series (14 commits), apply with `git am` |
 | `scripts/` | Launchers: `play_1x_120fps.bat/.sh`, `play_qhd.bat` |
 | `game/` | Extracted game files (copyrighted, gitignored) |
-| `CMakeLists.txt`, `CMakePresets.json` | Build; SDK boilerplate comes from `generated/rexglue.cmake` |
+| `CMakeLists.txt`, `CMakePresets.json` | Build; links `rex::shader` and SDK boilerplate from `generated/rexglue.cmake` |
 
 ## Build
 
@@ -68,9 +68,13 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   0 = uncapped), `--ssx_present_interval` (guest vblanks per flip),
   `--video_mode_refresh_rate` (240 → 120 fps), `--resolution_scale=2`,
   `--render_target_path_d3d12=rov`, `--gpu_backend=vulkan|d3d12`, `--ssx_show_fps`,
-  `--ssx_d3d_trace`.
+  `--ssx_d3d_trace`, `--ssx_native_shader_test`.
 - Crash reports go to `ssx_crash.txt` next to the exe. Symbolize offsets with
-  `llvm-symbolizer --obj=<dll> --relative-address` (SDK Release builds emit PDBs).
+  `llvm-symbolizer --obj=<exe or dll> --relative-address 0x...`. On Windows the ssx
+  Release build emits `ssx.pdb` (`-gline-tables-only -gcodeview` + `/DEBUG` on the `ssx`
+  target only; guest code resolves to `sub_XXXXXXXX` via public symbols). The SDK install
+  step does not copy PDBs, so `out/install/win-amd64/bin/rexruntime.pdb` can be stale: use
+  the one next to the freshly built DLL in `../rexglue-sdk/out/win-amd64/Release/`.
 
 ## Conventions
 
@@ -115,6 +119,14 @@ Hand-fixed boundaries go to `ssx_functions.toml`. Re-run codegen afterwards.
 - Vulkan GPU debugging: enable RenderDoc's layer and pass `--renderdoc_capture_swap=N`
   (`-1` = capture after F11).
 - 2x resolution fixes are D3D12-only; use 1x on Vulkan.
+- Guest shader containers (`pFunction`): `+4` ucode offset, `+8` ucode size, `+0x18`
+  header offset of a program descriptor (`desc+0` program offset inside the ucode blob,
+  `desc+4` program size). Most blobs start with literal float constants, so the Xenos
+  program does not begin at the ucode offset. `Shader::AnalyzeUcode` trusts the control
+  flow program (no bounds checks, null names for unknown fetch opcodes), so validate
+  microcode before handing it to the SDK.
+- Junctions from a worktree's `generated/` to the main workspace: building there can re-run
+  codegen, which rewrites `generated/default/codegen.d` with the worktree's paths.
 
 ## Git / public repo rules
 

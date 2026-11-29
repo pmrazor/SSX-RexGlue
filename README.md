@@ -102,6 +102,10 @@ An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it)
 Diagnostics (off by default): `--ssx_d3d_trace` (traces guest D3D9 API calls,
 histograms, shader blob counts, and dead-path checks, overwriting
 `ssx_d3d_trace.txt` next to the exe every 10 s and at exit),
+`--ssx_native_shader_test` (with `--ssx_renderer=native`, translates each
+distinct VS/PS microcode program via `SpirvShaderTranslator` and logs OK/failed
+counts at shutdown and in `ssx_d3d_trace.txt`; malformed microcode is skipped, counted and
+its container dumped as `ssx_shader_reject_*.bin` in the working directory, at most 16),
 `--d3d12_gpu_profile` (GPU time per category),
 `--d3d12_log_texture_loads`, `--d3d12_diagnose_invalid_command_lists`,
 `--log_wait_stats`, `--log_resolves`, `--dump_shaders=<dir>` (also SPIR-V on
@@ -145,6 +149,9 @@ to the exe.
   only be zero (`--vulkan_skip_zero_stencil_transfers`)
 - Partial reloads of GPU-written slices of 2D array and tiled 3D textures (SSX's
   snow trail volume was fully reloaded many times per frame)
+- Standalone `rexshader` static library (`rex::shader`) exporting Xenos
+  shader/ucode/draw translation (`SpirvShaderTranslator`) and Vulkan SPIR-V /
+  texture format helpers for native renderer consumers
 - Optional diagnostics listed above
 
 ### Regenerating `ssx_datarefs.toml`
