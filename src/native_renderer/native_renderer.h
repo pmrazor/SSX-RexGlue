@@ -1,4 +1,8 @@
-// ssx - Native Vulkan D3D9 HLE renderer (Milestone M0: presenter clear + host fence timeline).
+// ssx - Native Vulkan D3D9 HLE renderer.
+//
+// M0: host fence timeline, VBlank pacing, presenter output.
+// M1 part C: guest draws / clears / resolves recorded as real Vulkan commands
+// (dynamic rendering), frontbuffer resolve presented through VulkanPresenter.
 
 #pragma once
 
@@ -15,14 +19,22 @@
 #include <utility>
 #include <vector>
 
+#include <rex/cvar.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/system/xmemory.h>
 #include <rex/ui/vulkan/device.h>
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/submission_tracker.h>
 
+#include "native_renderer/buffer_manager.h"
+#include "native_renderer/pipeline_cache.h"
+#include "native_renderer/render_target_manager.h"
 #include "native_renderer/shader_manager.h"
+#include "native_renderer/state_decoder.h"
 #include "native_renderer/texture_manager.h"
+
+REXCVAR_DECLARE(int32_t, ssx_native_draw_log_frames);
+REXCVAR_DECLARE(bool, ssx_native_draws);
 
 namespace ssx::native {
 
@@ -41,8 +53,8 @@ class NativeRenderer {
     return device_addr_.load(std::memory_order_acquire);
   }
 
-  // Frame end: refreshes VulkanPresenter guest output with the M0 clear color and
-  // advances the host fence timeline.
+  // Frame end: presents the frontbuffer resolve (or the M0 clear color when no
+  // frontbuffer was resolved), submits the frame and advances the fence timeline.
   void Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer);
 
   // Host fence timeline (replaces Xenos CP writeback fences).
@@ -61,6 +73,27 @@ class NativeRenderer {
                                 uint32_t vec4_count);
   void SetPixelShaderConstantF(uint8_t* base, uint32_t start_reg, uint32_t ptr,
                                uint32_t vec4_count);
+
+  // --- M1 part C: draws, clears, resolves -----------------------------------
+  // DrawIndexedVertices (0x823358A0): r4 prim, r5 base vertex, r6 start index, r7 index count.
+  void DrawIndexed(uint8_t* base, uint32_t dev, uint32_t prim, int32_t base_vertex,
+                   uint32_t start_index, uint32_t index_count);
+  // DrawVertices (0x82335488): r4 prim, r5 start vertex, r6 vertex count.
+  void DrawAuto(uint8_t* base, uint32_t dev, uint32_t prim, uint32_t start_vertex,
+                uint32_t vertex_count);
+  // DrawVerticesUP (0x82334E60): r4 prim, r5 vertex count, r6 data, r7 stride.
+  void DrawUP(uint8_t* base, uint32_t dev, uint32_t prim, uint32_t vertex_count,
+              uint32_t data_addr, uint32_t stride);
+  // ClearF (0x82334860): r4 flags, r5 pRect, r6 pColor (float4), f1 Z, r8 stencil.
+  void ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_t rect_addr,
+              uint32_t color_addr, float z, uint32_t stencil);
+  // Resolve (0x823418A8): r4 flags, r5 pSrcRect, r6 pDestTexture, r7 pDestPoint,
+  // r8 level, r9 slice, r10 pClearColor, f1 clearZ, *(r1+92) clearStencil.
+  void Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32_t src_rect_addr,
+               uint32_t dest_texture, uint32_t dest_point_addr, uint32_t level, uint32_t slice,
+               uint32_t clear_color_addr, float clear_z, uint32_t clear_stencil);
+  // VB/IB lock notification (refreshes de-duplicated vertex uploads).
+  void NotifyGuestBufferWrite() noexcept;
 
   // Risk R8: track and log SetPredication r4 values.
   void OnSetPredication(uint8_t* base, uint32_t dev, uint32_t predication_select,
@@ -89,29 +122,72 @@ class NativeRenderer {
   NativeRenderer(const NativeRenderer&) = delete;
   NativeRenderer& operator=(const NativeRenderer&) = delete;
 
-  static constexpr size_t kFrameSlotCount =
-      rex::ui::vulkan::VulkanPresenter::kMaxActiveGuestOutputImageVersions;
+  static constexpr uint32_t kSubmissionSlotCount = 4;
+  static constexpr VkDeviceSize kRingSlotSize = 48ull * 1024ull * 1024ull;
 
-  struct FrameCommandSlot {
+  struct SubmissionSlot {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     uint64_t submission_index = 0;
+    VkDescriptorPool transient_pool = VK_NULL_HANDLE;
+    VkDescriptorSet shared_memory_set = VK_NULL_HANDLE;
+    VkDescriptorSet constants_set = VK_NULL_HANDLE;
   };
 
-  struct GuestOutputDescriptorSlot {
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    uint64_t bound_image_version = UINT64_MAX;
-    uint64_t last_submission_index = 0;
+  struct NullImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+  };
+
+  enum class DrawKind { kIndexed, kAuto, kUP };
+  struct DrawRequest {
+    uint8_t* base = nullptr;
+    uint32_t dev = 0;
+    DrawKind kind = DrawKind::kAuto;
+    rex::graphics::xenos::PrimitiveType prim = rex::graphics::xenos::PrimitiveType::kNone;
+    int32_t base_vertex = 0;
+    uint32_t start = 0;
+    uint32_t count = 0;
+    uint32_t up_data = 0;
+    uint32_t up_stride = 0;
+  };
+  enum class DrawResult { kDone, kSkipped, kOutOfSpace, kFailed };
+
+  // Constant-buffer upload with de-duplication against the previous draw.
+  struct ConstantUploadCache {
+    std::vector<uint8_t> last_bytes;
+    VkDeviceSize last_offset = 0;
+    bool valid = false;
   };
 
   uint32_t ResolveDeviceAddr(uint8_t* base, uint32_t explicit_dev) const noexcept;
   void WriteGuestFenceStateLocked(uint8_t* base, uint32_t dev) noexcept;
   void RefreshCompletedFencesLocked(uint8_t* base, uint32_t dev);
+  // Submits the open command buffer if any (or an empty fence-signalling batch).
   bool SubmitEmptyFenceSignalLocked();
   void AwaitPendingAsyncResources();
-  bool RefreshGuestOutputClear(
-      rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& context, uint32_t width,
-      uint32_t height);
+
+  // Command buffer / submission management.
+  bool CreateSubmissionResources();
+  bool CreateNullImages();
+  bool CreatePresentPipeline();
+  bool BeginCommandsLocked();
+  bool SubmitLocked();
+  void EndRenderingLocked();
+  bool BeginRenderingLocked(RenderTarget* color, RenderTarget* depth);
+  void InvalidateConstantCachesLocked();
+  bool UploadConstantLocked(ConstantUploadCache& cache, const void* data, size_t size,
+                            uint32_t& offset_out);
+
+  // Draw path.
+  void ExecuteDrawLocked(const DrawRequest& req);
+  DrawResult TryDrawLocked(const DrawRequest& req, uint32_t dev);
+  bool GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, RenderTarget*& color_out,
+                                   RenderTarget*& depth_out);
+  bool PresentLocked(rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& context,
+                     uint32_t width, uint32_t height, const TextureHandle* frontbuffer);
+  bool ShouldLogDrawsLocked() const;
 
   mutable std::mutex gpu_mutex_;
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
@@ -119,17 +195,40 @@ class NativeRenderer {
   std::unique_ptr<rex::ui::vulkan::VulkanSubmissionTracker> submission_tracker_;
   rex::memory::Memory* memory_ = nullptr;
   std::unique_ptr<TextureManager> texture_manager_;
+  std::unique_ptr<BufferManager> buffer_manager_;
+  std::unique_ptr<RenderTargetManager> render_target_manager_;
+  std::unique_ptr<PipelineCache> pipeline_cache_;
+  std::unique_ptr<StateDecoder> state_decoder_;
   bool initialized_ = false;
+  bool draws_supported_ = false;
 
-  std::array<FrameCommandSlot, kFrameSlotCount> frame_slots_{};
-  size_t next_frame_slot_ = 0;
+  std::array<SubmissionSlot, kSubmissionSlotCount> slots_{};
+  uint32_t current_slot_ = 0;
+  bool cmd_open_ = false;
+  uint64_t open_submission_ = 0;
+  VkDescriptorPool persistent_pool_ = VK_NULL_HANDLE;
 
-  VkDescriptorSetLayout clear_desc_layout_ = VK_NULL_HANDLE;
-  VkPipelineLayout clear_pipeline_layout_ = VK_NULL_HANDLE;
-  VkPipeline clear_pipeline_ = VK_NULL_HANDLE;
-  VkDescriptorPool clear_desc_pool_ = VK_NULL_HANDLE;
-  std::array<GuestOutputDescriptorSlot, kFrameSlotCount> clear_desc_slots_{};
-  size_t next_desc_slot_ = 0;
+  // Dynamic rendering state.
+  bool rendering_active_ = false;
+  RenderTarget* active_color_ = nullptr;
+  RenderTarget* active_depth_ = nullptr;
+  VkRect2D render_area_{};
+
+  // Null images bound for missing textures.
+  NullImage null_2d_array_;
+  NullImage null_3d_;
+  NullImage null_cube_;
+  bool null_images_initialized_ = false;
+
+  // Present compute pipeline.
+  VkDescriptorSetLayout present_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout present_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline present_pipeline_ = VK_NULL_HANDLE;
+  VkSampler present_sampler_ = VK_NULL_HANDLE;
+
+  std::array<ConstantUploadCache, rex::graphics::SpirvShaderTranslator::kConstantBufferCount>
+      constant_caches_{};
+  VkDeviceSize uniform_alignment_ = 256;
 
   std::atomic<uint32_t> device_addr_{0};
   uint32_t current_fence_ = 2;
@@ -145,6 +244,28 @@ class NativeRenderer {
   std::mutex const_mutex_;
   std::array<std::array<float, 4>, 256> vs_float_consts_{};
   std::array<std::array<float, 4>, 256> ps_float_consts_{};
+
+  // Draw statistics (guarded by gpu_mutex_).
+  struct DrawStats {
+    uint64_t draws_total = 0;
+    uint64_t draws_done = 0;
+    uint64_t draws_no_shader = 0;
+    uint64_t draws_no_rasterization = 0;
+    uint64_t draws_unsupported_prim = 0;
+    uint64_t draws_failed = 0;
+    uint64_t draws_out_of_space = 0;
+    uint64_t clears = 0;
+    uint64_t resolves = 0;
+    uint64_t resolves_failed = 0;
+    uint64_t submissions = 0;
+    uint64_t presents_frontbuffer = 0;
+    uint64_t presents_fallback = 0;
+    std::array<uint64_t, 32> prim_counts{};
+  };
+  DrawStats stats_;
+  uint64_t frame_draws_ = 0;
+  uint64_t frame_index_ = 0;
+  std::unordered_set<uint64_t> warned_keys_;
 
   mutable std::mutex diag_mutex_;
   std::unordered_map<uint32_t, uint64_t> predication_r4_counts_;

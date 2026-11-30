@@ -405,6 +405,8 @@ REX_HOOK_RAW(sub_82328E80) {
   if (UseNativePath() && IsPlausibleGuestAddr(ctx.r1.u32 + 84u)) {
     const uint32_t flags = LoadGuestU32(base, ctx.r1.u32 + 84u);
     StoreGuestU32(base, ctx.r1.u32 + 84u, flags | 0x2u);
+    // Locked VB/IB/texture data may change: refresh de-duplicated ring copies.
+    ssx::native::NativeRenderer::Get().NotifyGuestBufferWrite();
   }
   __imp__sub_82328E80(ctx, base);
 }
@@ -510,7 +512,8 @@ REX_HOOK_RAW(sub_8232D248) {
   ssx::native::NativeRenderer::Get().SetPixelShaderConstantF(base, start_reg, data_ptr, count);
 }
 
-// GpuLoadShaderConstantF (0x8234CA88): r3=pDevice, r4=StartReg(0..255 VS, 256..511 PS), r5=pData, r6=Vec4Count
+// GpuLoadShaderConstantF (0x8234CA88): r3=pDevice, r4=Stage(0 VS, 1 PS),
+// r5=StartReg, r6=pData, r7=Vec4Count (combined index = (r4 << 8) + r5).
 REX_EXTERN(__imp__sub_8234CA88);
 REX_HOOK_RAW(sub_8234CA88) {
   if (ssx::D3dTraceEnabled()) [[unlikely]] {
@@ -520,14 +523,14 @@ REX_HOOK_RAW(sub_8234CA88) {
     __imp__sub_8234CA88(ctx, base);
     return;
   }
-  const uint32_t start_reg = ctx.r4.u32;
-  const uint32_t data_ptr = ctx.r5.u32;
-  const uint32_t vec4_count = ctx.r6.u32;
-  if (start_reg < 256u) {
-    ssx::native::NativeRenderer::Get().SetVertexShaderConstantF(base, start_reg, data_ptr,
+  const uint32_t combined = (ctx.r4.u32 << 8) + ctx.r5.u32;
+  const uint32_t data_ptr = ctx.r6.u32;
+  const uint32_t vec4_count = ctx.r7.u32;
+  if (combined < 256u) {
+    ssx::native::NativeRenderer::Get().SetVertexShaderConstantF(base, combined, data_ptr,
                                                                 vec4_count);
-  } else if (start_reg < 512u) {
-    ssx::native::NativeRenderer::Get().SetPixelShaderConstantF(base, start_reg - 256u, data_ptr,
+  } else if (combined < 512u) {
+    ssx::native::NativeRenderer::Get().SetPixelShaderConstantF(base, combined - 256u, data_ptr,
                                                                vec4_count);
   }
   ctx.r3.u64 = 0;
@@ -563,7 +566,7 @@ REX_HOOK_RAW(sub_8234C9F8) {
 }
 
 // ============================================================================
-// Clears, Resolves, and Draws (Suppressed in M0)
+// Clears, Resolves, and Draws (recorded as Vulkan commands in native mode)
 // ============================================================================
 
 // Clear (0x823347A0)
@@ -572,11 +575,9 @@ REX_HOOK_RAW(sub_823347A0) {
   if (ssx::D3dTraceEnabled()) [[unlikely]] {
     ssx::D3dTraceSharedSimple(ssx::SharedSimpleApi::kApi_823347A0);
   }
-  if (!UseNativePath()) {
-    __imp__sub_823347A0(ctx, base);
-    return;
-  }
-  ctx.r3.u64 = 0;
+  // Native mode also runs the original: it converts the D3DCOLOR to a float4 and
+  // calls ClearF (sub_82334860, hooked below) per rectangle without ring writes.
+  __imp__sub_823347A0(ctx, base);
 }
 
 // ClearF (0x82334860)
@@ -589,6 +590,9 @@ REX_HOOK_RAW(sub_82334860) {
     __imp__sub_82334860(ctx, base);
     return;
   }
+  // ClearF: r3=dev, r4=Flags, r5=pRect, r6=pColor (float4), f1=Z, r8=Stencil.
+  ssx::native::NativeRenderer::Get().ClearF(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                            float(ctx.f1.f64), ctx.r8.u32);
   ctx.r3.u64 = 0;
 }
 
@@ -602,6 +606,12 @@ REX_HOOK_RAW(sub_823418A8) {
     __imp__sub_823418A8(ctx, base);
     return;
   }
+  // r3=dev, r4=Flags, r5=pSrcRect, r6=pDestTexture, r7=pDestPoint, r8=Level, r9=Slice,
+  // r10=pClearColor, f1=ClearZ, *(r1 + 92)=ClearStencil.
+  const uint32_t clear_stencil = LoadGuestU32(base, ctx.r1.u32 + 92u);
+  ssx::native::NativeRenderer::Get().Resolve(
+      base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32,
+      ctx.r10.u32, float(ctx.f1.f64), clear_stencil);
   ctx.r3.u64 = 0;
 }
 
@@ -618,6 +628,9 @@ REX_HOOK_RAW(sub_82335488) {
   if (g_native_texture_dump.load(std::memory_order_relaxed)) [[unlikely]] {
     ssx::native::NativeRenderer::Get().OnDrawForTextureDump(base, ctx.r3.u32);
   }
+  // r4=PrimType, r5=StartVertex, r6=VertexCount.
+  ssx::native::NativeRenderer::Get().DrawAuto(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32,
+                                              ctx.r6.u32);
   ClearDirtyStateBitmasks(base, ctx.r3.u32);
   ctx.r3.u64 = 0;
 }
@@ -635,6 +648,9 @@ REX_HOOK_RAW(sub_823358A0) {
   if (g_native_texture_dump.load(std::memory_order_relaxed)) [[unlikely]] {
     ssx::native::NativeRenderer::Get().OnDrawForTextureDump(base, ctx.r3.u32);
   }
+  // r4=PrimType, r5=BaseVertexIndex, r6=StartIndex, r7=IndexCount.
+  ssx::native::NativeRenderer::Get().DrawIndexed(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.s32,
+                                                 ctx.r6.u32, ctx.r7.u32);
   ClearDirtyStateBitmasks(base, ctx.r3.u32);
   ctx.r3.u64 = 0;
 }
@@ -652,6 +668,10 @@ REX_HOOK_RAW(sub_82334E60) {
   if (g_native_texture_dump.load(std::memory_order_relaxed)) [[unlikely]] {
     ssx::native::NativeRenderer::Get().OnDrawForTextureDump(base, ctx.r3.u32);
   }
+  // r4=PrimType, r5=VertexCount, r6=pVertexData, r7=Stride (verified from sub_82334E60:
+  // memcpy(sub_823349A0(dev, prim, count, stride), data, count * stride)).
+  ssx::native::NativeRenderer::Get().DrawUP(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                            ctx.r7.u32);
   ClearDirtyStateBitmasks(base, ctx.r3.u32);
   ctx.r3.u64 = 0;
 }

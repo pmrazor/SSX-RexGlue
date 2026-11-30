@@ -1,4 +1,5 @@
-// ssx - Native Vulkan D3D9 HLE renderer (Milestone M0: presenter clear + host fence timeline).
+// ssx - Native Vulkan D3D9 HLE renderer: lifecycle, submissions, present and fences.
+// The draw / clear / resolve path lives in native_renderer_draw.cpp.
 
 #include "native_renderer/native_renderer.h"
 
@@ -17,71 +18,108 @@
 
 #include "native_renderer/native_graphics_system.h"
 #include "native_renderer/shader_manager.h"
+#include "native_renderer/vk_extra_functions.h"
+
+REXCVAR_DEFINE_INT32(ssx_native_draw_log_frames, 0, "SSX",
+                     "Native renderer: log every draw / clear / resolve for the first N frames "
+                     "that contain draws (0 = off).");
+REXCVAR_DEFINE_BOOL(ssx_native_draws, true, "SSX",
+                    "Native renderer: record guest draws (false = M0 behaviour, only the clear "
+                    "color is presented).");
 
 namespace ssx::native {
 
 namespace {
 
-// Precompiled SPIR-V compute shader (Vulkan 1.0, GLSL 450):
-//   layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
-//   layout(set = 0, binding = 0, rgb10_a2) uniform writeonly image2D guest_output;
-//   layout(push_constant) uniform ClearConstants { vec4 clear_color; uvec2 extent; } pc;
+// Precompiled SPIR-V compute shader (Vulkan 1.0, GLSL 450, glslangValidator 11.12):
+//   layout(local_size_x = 16, local_size_y = 8) in;
+//   layout(set = 0, binding = 0) uniform sampler2DArray src_tex;
+//   layout(set = 0, binding = 1, rgb10_a2) uniform writeonly image2D dst_img;
+//   layout(push_constant) uniform PresentConstants {
+//     vec4 fallback_color; uvec2 extent; uvec2 src_extent; } pc;
 //   void main() {
-//     uvec2 pixel = gl_GlobalInvocationID.xy;
-//     if (any(greaterThanEqual(pixel, pc.extent))) return;
-//     imageStore(guest_output, ivec2(pixel), pc.clear_color);
+//     uvec2 p = gl_GlobalInvocationID.xy;
+//     if (any(greaterThanEqual(p, pc.extent))) return;
+//     vec4 c = pc.fallback_color;
+//     if (all(lessThan(p, pc.src_extent)))
+//       c = vec4(texelFetch(src_tex, ivec3(ivec2(p), 0), 0).rgb, 1.0);
+//     imageStore(dst_img, ivec2(p), c);
 //   }
-constexpr uint32_t kClearGuestOutputCs[] = {
-    0x07230203, 0x00010000, 0x0008000b, 0x00000030, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
+constexpr uint32_t kPresentCs[] = {
+    0x07230203, 0x00010000, 0x0008000b, 0x0000004f, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
     0x00000031, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e,
     0x00000000, 0x00000001, 0x0006000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000c,
     0x00060010, 0x00000004, 0x00000011, 0x00000010, 0x00000008, 0x00000001, 0x00030003, 0x00000002,
-    0x000001c2, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00040005, 0x00000009, 0x65786970,
-    0x0000006c, 0x00080005, 0x0000000c, 0x475f6c67, 0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69,
-    0x00000044, 0x00060005, 0x00000012, 0x61656c43, 0x6e6f4372, 0x6e617473, 0x00007374, 0x00060006,
-    0x00000012, 0x00000000, 0x61656c63, 0x6f635f72, 0x00726f6c, 0x00050006, 0x00000012, 0x00000001,
-    0x65747865, 0x0000746e, 0x00030005, 0x00000014, 0x00000000, 0x00060005, 0x00000023, 0x73657567,
-    0x756f5f74, 0x74757074, 0x00000000, 0x00040047, 0x0000000c, 0x0000000b, 0x0000001c, 0x00050048,
-    0x00000012, 0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000012, 0x00000001, 0x00000023,
-    0x00000010, 0x00030047, 0x00000012, 0x00000002, 0x00040047, 0x00000023, 0x00000022, 0x00000000,
-    0x00040047, 0x00000023, 0x00000021, 0x00000000, 0x00030047, 0x00000023, 0x00000019, 0x00040047,
-    0x0000002f, 0x0000000b, 0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
-    0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040017, 0x00000007, 0x00000006, 0x00000002,
-    0x00040020, 0x00000008, 0x00000007, 0x00000007, 0x00040017, 0x0000000a, 0x00000006, 0x00000003,
-    0x00040020, 0x0000000b, 0x00000001, 0x0000000a, 0x0004003b, 0x0000000b, 0x0000000c, 0x00000001,
-    0x00030016, 0x00000010, 0x00000020, 0x00040017, 0x00000011, 0x00000010, 0x00000004, 0x0004001e,
-    0x00000012, 0x00000011, 0x00000007, 0x00040020, 0x00000013, 0x00000009, 0x00000012, 0x0004003b,
-    0x00000013, 0x00000014, 0x00000009, 0x00040015, 0x00000015, 0x00000020, 0x00000001, 0x0004002b,
-    0x00000015, 0x00000016, 0x00000001, 0x00040020, 0x00000017, 0x00000009, 0x00000007, 0x00020014,
-    0x0000001a, 0x00040017, 0x0000001b, 0x0000001a, 0x00000002, 0x00090019, 0x00000021, 0x00000010,
-    0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000002, 0x0000000b, 0x00040020, 0x00000022,
-    0x00000000, 0x00000021, 0x0004003b, 0x00000022, 0x00000023, 0x00000000, 0x00040017, 0x00000026,
-    0x00000015, 0x00000002, 0x0004002b, 0x00000015, 0x00000028, 0x00000000, 0x00040020, 0x00000029,
-    0x00000009, 0x00000011, 0x0004002b, 0x00000006, 0x0000002c, 0x00000010, 0x0004002b, 0x00000006,
-    0x0000002d, 0x00000008, 0x0004002b, 0x00000006, 0x0000002e, 0x00000001, 0x0006002c, 0x0000000a,
-    0x0000002f, 0x0000002c, 0x0000002d, 0x0000002e, 0x00050036, 0x00000002, 0x00000004, 0x00000000,
-    0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000008, 0x00000009, 0x00000007, 0x0004003d,
-    0x0000000a, 0x0000000d, 0x0000000c, 0x0007004f, 0x00000007, 0x0000000e, 0x0000000d, 0x0000000d,
-    0x00000000, 0x00000001, 0x0003003e, 0x00000009, 0x0000000e, 0x0004003d, 0x00000007, 0x0000000f,
-    0x00000009, 0x00050041, 0x00000017, 0x00000018, 0x00000014, 0x00000016, 0x0004003d, 0x00000007,
-    0x00000019, 0x00000018, 0x000500ae, 0x0000001b, 0x0000001c, 0x0000000f, 0x00000019, 0x0004009a,
-    0x0000001a, 0x0000001d, 0x0000001c, 0x000300f7, 0x0000001f, 0x00000000, 0x000400fa, 0x0000001d,
-    0x0000001e, 0x0000001f, 0x000200f8, 0x0000001e, 0x000100fd, 0x000200f8, 0x0000001f, 0x0004003d,
-    0x00000021, 0x00000024, 0x00000023, 0x0004003d, 0x00000007, 0x00000025, 0x00000009, 0x0004007c,
-    0x00000026, 0x00000027, 0x00000025, 0x00050041, 0x00000029, 0x0000002a, 0x00000014, 0x00000028,
-    0x0004003d, 0x00000011, 0x0000002b, 0x0000002a, 0x00040063, 0x00000024, 0x00000027, 0x0000002b,
+    0x000001c2, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00030005, 0x00000009, 0x00000070,
+    0x00080005, 0x0000000c, 0x475f6c67, 0x61626f6c, 0x766e496c, 0x7461636f, 0x496e6f69, 0x00000044,
+    0x00070005, 0x00000012, 0x73657250, 0x43746e65, 0x74736e6f, 0x73746e61, 0x00000000, 0x00070006,
+    0x00000012, 0x00000000, 0x6c6c6166, 0x6b636162, 0x6c6f635f, 0x0000726f, 0x00050006, 0x00000012,
+    0x00000001, 0x65747865, 0x0000746e, 0x00060006, 0x00000012, 0x00000002, 0x5f637273, 0x65747865,
+    0x0000746e, 0x00030005, 0x00000014, 0x00006370, 0x00030005, 0x00000022, 0x00000063, 0x00040005,
+    0x00000032, 0x5f637273, 0x00786574, 0x00040005, 0x00000046, 0x5f747364, 0x00676d69, 0x00040047,
+    0x0000000c, 0x0000000b, 0x0000001c, 0x00050048, 0x00000012, 0x00000000, 0x00000023, 0x00000000,
+    0x00050048, 0x00000012, 0x00000001, 0x00000023, 0x00000010, 0x00050048, 0x00000012, 0x00000002,
+    0x00000023, 0x00000018, 0x00030047, 0x00000012, 0x00000002, 0x00040047, 0x00000032, 0x00000022,
+    0x00000000, 0x00040047, 0x00000032, 0x00000021, 0x00000000, 0x00040047, 0x00000046, 0x00000022,
+    0x00000000, 0x00040047, 0x00000046, 0x00000021, 0x00000001, 0x00030047, 0x00000046, 0x00000019,
+    0x00040047, 0x0000004e, 0x0000000b, 0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
+    0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040017, 0x00000007, 0x00000006,
+    0x00000002, 0x00040020, 0x00000008, 0x00000007, 0x00000007, 0x00040017, 0x0000000a, 0x00000006,
+    0x00000003, 0x00040020, 0x0000000b, 0x00000001, 0x0000000a, 0x0004003b, 0x0000000b, 0x0000000c,
+    0x00000001, 0x00030016, 0x00000010, 0x00000020, 0x00040017, 0x00000011, 0x00000010, 0x00000004,
+    0x0005001e, 0x00000012, 0x00000011, 0x00000007, 0x00000007, 0x00040020, 0x00000013, 0x00000009,
+    0x00000012, 0x0004003b, 0x00000013, 0x00000014, 0x00000009, 0x00040015, 0x00000015, 0x00000020,
+    0x00000001, 0x0004002b, 0x00000015, 0x00000016, 0x00000001, 0x00040020, 0x00000017, 0x00000009,
+    0x00000007, 0x00020014, 0x0000001a, 0x00040017, 0x0000001b, 0x0000001a, 0x00000002, 0x00040020,
+    0x00000021, 0x00000007, 0x00000011, 0x0004002b, 0x00000015, 0x00000023, 0x00000000, 0x00040020,
+    0x00000024, 0x00000009, 0x00000011, 0x0004002b, 0x00000015, 0x00000028, 0x00000002, 0x00090019,
+    0x0000002f, 0x00000010, 0x00000001, 0x00000000, 0x00000001, 0x00000000, 0x00000001, 0x00000000,
+    0x0003001b, 0x00000030, 0x0000002f, 0x00040020, 0x00000031, 0x00000000, 0x00000030, 0x0004003b,
+    0x00000031, 0x00000032, 0x00000000, 0x00040017, 0x00000035, 0x00000015, 0x00000002, 0x00040017,
+    0x00000037, 0x00000015, 0x00000003, 0x00040017, 0x0000003d, 0x00000010, 0x00000003, 0x0004002b,
+    0x00000010, 0x0000003f, 0x3f800000, 0x00090019, 0x00000044, 0x00000010, 0x00000001, 0x00000000,
+    0x00000000, 0x00000000, 0x00000002, 0x0000000b, 0x00040020, 0x00000045, 0x00000000, 0x00000044,
+    0x0004003b, 0x00000045, 0x00000046, 0x00000000, 0x0004002b, 0x00000006, 0x0000004b, 0x00000010,
+    0x0004002b, 0x00000006, 0x0000004c, 0x00000008, 0x0004002b, 0x00000006, 0x0000004d, 0x00000001,
+    0x0006002c, 0x0000000a, 0x0000004e, 0x0000004b, 0x0000004c, 0x0000004d, 0x00050036, 0x00000002,
+    0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000008, 0x00000009,
+    0x00000007, 0x0004003b, 0x00000021, 0x00000022, 0x00000007, 0x0004003d, 0x0000000a, 0x0000000d,
+    0x0000000c, 0x0007004f, 0x00000007, 0x0000000e, 0x0000000d, 0x0000000d, 0x00000000, 0x00000001,
+    0x0003003e, 0x00000009, 0x0000000e, 0x0004003d, 0x00000007, 0x0000000f, 0x00000009, 0x00050041,
+    0x00000017, 0x00000018, 0x00000014, 0x00000016, 0x0004003d, 0x00000007, 0x00000019, 0x00000018,
+    0x000500ae, 0x0000001b, 0x0000001c, 0x0000000f, 0x00000019, 0x0004009a, 0x0000001a, 0x0000001d,
+    0x0000001c, 0x000300f7, 0x0000001f, 0x00000000, 0x000400fa, 0x0000001d, 0x0000001e, 0x0000001f,
+    0x000200f8, 0x0000001e, 0x000100fd, 0x000200f8, 0x0000001f, 0x00050041, 0x00000024, 0x00000025,
+    0x00000014, 0x00000023, 0x0004003d, 0x00000011, 0x00000026, 0x00000025, 0x0003003e, 0x00000022,
+    0x00000026, 0x0004003d, 0x00000007, 0x00000027, 0x00000009, 0x00050041, 0x00000017, 0x00000029,
+    0x00000014, 0x00000028, 0x0004003d, 0x00000007, 0x0000002a, 0x00000029, 0x000500b0, 0x0000001b,
+    0x0000002b, 0x00000027, 0x0000002a, 0x0004009b, 0x0000001a, 0x0000002c, 0x0000002b, 0x000300f7,
+    0x0000002e, 0x00000000, 0x000400fa, 0x0000002c, 0x0000002d, 0x0000002e, 0x000200f8, 0x0000002d,
+    0x0004003d, 0x00000030, 0x00000033, 0x00000032, 0x0004003d, 0x00000007, 0x00000034, 0x00000009,
+    0x0004007c, 0x00000035, 0x00000036, 0x00000034, 0x00050051, 0x00000015, 0x00000038, 0x00000036,
+    0x00000000, 0x00050051, 0x00000015, 0x00000039, 0x00000036, 0x00000001, 0x00060050, 0x00000037,
+    0x0000003a, 0x00000038, 0x00000039, 0x00000023, 0x00040064, 0x0000002f, 0x0000003b, 0x00000033,
+    0x0007005f, 0x00000011, 0x0000003c, 0x0000003b, 0x0000003a, 0x00000002, 0x00000023, 0x0008004f,
+    0x0000003d, 0x0000003e, 0x0000003c, 0x0000003c, 0x00000000, 0x00000001, 0x00000002, 0x00050051,
+    0x00000010, 0x00000040, 0x0000003e, 0x00000000, 0x00050051, 0x00000010, 0x00000041, 0x0000003e,
+    0x00000001, 0x00050051, 0x00000010, 0x00000042, 0x0000003e, 0x00000002, 0x00070050, 0x00000011,
+    0x00000043, 0x00000040, 0x00000041, 0x00000042, 0x0000003f, 0x0003003e, 0x00000022, 0x00000043,
+    0x000200f9, 0x0000002e, 0x000200f8, 0x0000002e, 0x0004003d, 0x00000044, 0x00000047, 0x00000046,
+    0x0004003d, 0x00000007, 0x00000048, 0x00000009, 0x0004007c, 0x00000035, 0x00000049, 0x00000048,
+    0x0004003d, 0x00000011, 0x0000004a, 0x00000022, 0x00040063, 0x00000047, 0x00000049, 0x0000004a,
     0x000100fd, 0x00010038,
 };
 
-struct ClearPushConstants {
-  float clear_color[4];
+struct PresentPushConstants {
+  float fallback_color[4];
   uint32_t extent[2];
+  uint32_t src_extent[2];
 };
-static_assert(sizeof(ClearPushConstants) == 24);
+static_assert(sizeof(PresentPushConstants) == 32);
 
-// Solid cobalt-blue M0 clear color so active RefreshGuestOutput frames are
+// Solid cobalt-blue fallback so frames without a frontbuffer resolve are
 // unmistakably distinct from an uninitialized / black window border.
-constexpr float kM0ClearColor[4] = {0.10f, 0.24f, 0.48f, 1.0f};
+constexpr float kFallbackClearColor[4] = {0.10f, 0.24f, 0.48f, 1.0f};
 
 inline bool IsPlausibleGuestAddr(uint32_t addr) noexcept { return addr >= 0x10000u; }
 
@@ -114,107 +152,11 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   presenter_ = presenter;
   submission_tracker_ =
       std::make_unique<rex::ui::vulkan::VulkanSubmissionTracker>(vulkan_device_);
-
-  const auto& dfn = vulkan_device_->functions();
-  const VkDevice device = vulkan_device_->device();
-
-  // Allocate per-frame command pools and primary command buffers.
-  for (FrameCommandSlot& slot : frame_slots_) {
-    VkCommandPoolCreateInfo pool_info{};
-    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-    pool_info.queueFamilyIndex = vulkan_device_->queue_family_graphics_compute();
-    if (dfn.vkCreateCommandPool(device, &pool_info, nullptr, &slot.pool) != VK_SUCCESS) {
-      REXLOG_ERROR("NativeRenderer: Failed to create Vulkan command pool");
-      return false;
-    }
-
-    VkCommandBufferAllocateInfo alloc_info{};
-    alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    alloc_info.commandPool = slot.pool;
-    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    alloc_info.commandBufferCount = 1;
-    if (dfn.vkAllocateCommandBuffers(device, &alloc_info, &slot.cmd) != VK_SUCCESS) {
-      REXLOG_ERROR("NativeRenderer: Failed to allocate Vulkan command buffer");
-      return false;
-    }
-    slot.submission_index = 0;
-  }
-
-  // Descriptor set layout + compute pipeline for M0 guest-output clear.
-  VkDescriptorSetLayoutBinding binding{};
-  binding.binding = 0;
-  binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-  binding.descriptorCount = 1;
-  binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-
-  VkDescriptorSetLayoutCreateInfo set_layout_info{};
-  set_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-  set_layout_info.bindingCount = 1;
-  set_layout_info.pBindings = &binding;
-  if (dfn.vkCreateDescriptorSetLayout(device, &set_layout_info, nullptr, &clear_desc_layout_) !=
-      VK_SUCCESS) {
-    REXLOG_ERROR("NativeRenderer: Failed to create clear descriptor set layout");
+  if (!ExtraVk().Load(vulkan_device_)) {
     return false;
   }
-
-  VkPushConstantRange push_range{};
-  push_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-  push_range.offset = 0;
-  push_range.size = sizeof(ClearPushConstants);
-
-  VkPipelineLayoutCreateInfo pipeline_layout_info{};
-  pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-  pipeline_layout_info.setLayoutCount = 1;
-  pipeline_layout_info.pSetLayouts = &clear_desc_layout_;
-  pipeline_layout_info.pushConstantRangeCount = 1;
-  pipeline_layout_info.pPushConstantRanges = &push_range;
-  if (dfn.vkCreatePipelineLayout(device, &pipeline_layout_info, nullptr,
-                                 &clear_pipeline_layout_) != VK_SUCCESS) {
-    REXLOG_ERROR("NativeRenderer: Failed to create clear pipeline layout");
-    return false;
-  }
-
-  clear_pipeline_ = rex::ui::vulkan::util::CreateComputePipeline(
-      vulkan_device_, clear_pipeline_layout_, kClearGuestOutputCs, sizeof(kClearGuestOutputCs));
-  if (clear_pipeline_ == VK_NULL_HANDLE) {
-    REXLOG_ERROR("NativeRenderer: Failed to create clear compute pipeline");
-    return false;
-  }
-
-  VkDescriptorPoolSize pool_size{};
-  pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-  pool_size.descriptorCount = uint32_t(kFrameSlotCount);
-
-  VkDescriptorPoolCreateInfo desc_pool_info{};
-  desc_pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-  desc_pool_info.maxSets = uint32_t(kFrameSlotCount);
-  desc_pool_info.poolSizeCount = 1;
-  desc_pool_info.pPoolSizes = &pool_size;
-  if (dfn.vkCreateDescriptorPool(device, &desc_pool_info, nullptr, &clear_desc_pool_) !=
-      VK_SUCCESS) {
-    REXLOG_ERROR("NativeRenderer: Failed to create clear descriptor pool");
-    return false;
-  }
-
-  std::array<VkDescriptorSetLayout, kFrameSlotCount> set_layouts;
-  set_layouts.fill(clear_desc_layout_);
-  std::array<VkDescriptorSet, kFrameSlotCount> allocated_sets{};
-
-  VkDescriptorSetAllocateInfo desc_alloc_info{};
-  desc_alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-  desc_alloc_info.descriptorPool = clear_desc_pool_;
-  desc_alloc_info.descriptorSetCount = uint32_t(kFrameSlotCount);
-  desc_alloc_info.pSetLayouts = set_layouts.data();
-  if (dfn.vkAllocateDescriptorSets(device, &desc_alloc_info, allocated_sets.data()) != VK_SUCCESS) {
-    REXLOG_ERROR("NativeRenderer: Failed to allocate clear descriptor sets");
-    return false;
-  }
-  for (size_t i = 0; i < kFrameSlotCount; ++i) {
-    clear_desc_slots_[i].set = allocated_sets[i];
-    clear_desc_slots_[i].bound_image_version = UINT64_MAX;
-    clear_desc_slots_[i].last_submission_index = 0;
-  }
+  uniform_alignment_ =
+      std::max<VkDeviceSize>(vulkan_device_->properties().minUniformBufferOffsetAlignment, 16);
 
   if (!texture_manager_) {
     texture_manager_ = std::make_unique<TextureManager>();
@@ -226,10 +168,252 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   if (memory_) {
     texture_manager_->SetMemory(memory_);
   }
+  texture_manager_->SetPreRecordHook([this]() { EndRenderingLocked(); });
+
+  const uint32_t shared_memory_binding_count =
+      uint32_t(1) << rex::graphics::SpirvShaderTranslator::GetSharedMemoryStorageBufferCountLog2(
+          vulkan_device_->properties().maxStorageBufferRange);
+  pipeline_cache_ = std::make_unique<PipelineCache>();
+  if (!pipeline_cache_->Initialize(vulkan_device_, shared_memory_binding_count)) {
+    REXLOG_ERROR("NativeRenderer: Failed to initialize PipelineCache");
+    return false;
+  }
+  buffer_manager_ = std::make_unique<BufferManager>();
+  if (!buffer_manager_->Initialize(vulkan_device_, kSubmissionSlotCount, kRingSlotSize)) {
+    REXLOG_ERROR("NativeRenderer: Failed to initialize BufferManager");
+    return false;
+  }
+  render_target_manager_ = std::make_unique<RenderTargetManager>();
+  render_target_manager_->Initialize(vulkan_device_);
+  state_decoder_ = std::make_unique<StateDecoder>();
+
+  if (!CreateSubmissionResources() || !CreateNullImages() || !CreatePresentPipeline()) {
+    return false;
+  }
+
+  draws_supported_ = vulkan_device_->properties().dynamicRendering;
+  if (!draws_supported_) {
+    REXLOG_ERROR(
+        "NativeRenderer: VK_KHR_dynamic_rendering is unavailable; guest draws are disabled "
+        "(only the clear color will be presented)");
+  }
 
   initialized_ = true;
   ShaderManager::Get().Initialize(vulkan_device_, 1, 1);
-  REXLOG_INFO("NativeRenderer: Initialized M0 Vulkan clear pipeline and fence tracker");
+  REXLOG_INFO(
+      "NativeRenderer: Initialized (dynamic_rendering={}, shared_memory_bindings={}, "
+      "ring={} x {} MiB, draws={})",
+      draws_supported_, shared_memory_binding_count, kSubmissionSlotCount, kRingSlotSize >> 20,
+      REXCVAR_GET(ssx_native_draws));
+  return true;
+}
+
+bool NativeRenderer::CreateSubmissionResources() {
+  const auto& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+
+  // Persistent pool: per-slot shared-memory + constants sets.
+  const uint32_t shared_count = pipeline_cache_->shared_memory_binding_count();
+  std::array<VkDescriptorPoolSize, 2> persistent_sizes{};
+  persistent_sizes[0] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, shared_count * kSubmissionSlotCount};
+  persistent_sizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                         rex::graphics::SpirvShaderTranslator::kConstantBufferCount *
+                             kSubmissionSlotCount};
+  VkDescriptorPoolCreateInfo pool_info{};
+  pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+  pool_info.maxSets = 2 * kSubmissionSlotCount;
+  pool_info.poolSizeCount = uint32_t(persistent_sizes.size());
+  pool_info.pPoolSizes = persistent_sizes.data();
+  if (dfn.vkCreateDescriptorPool(device, &pool_info, nullptr, &persistent_pool_) != VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: Failed to create the persistent descriptor pool");
+    return false;
+  }
+
+  using rex::graphics::SpirvShaderTranslator;
+  const VkDeviceSize constant_ranges[SpirvShaderTranslator::kConstantBufferCount] = {
+      sizeof(SpirvShaderTranslator::SystemConstants), 256 * 16, 256 * 16, 40 * 4, 192 * 4};
+
+  for (uint32_t i = 0; i < kSubmissionSlotCount; ++i) {
+    SubmissionSlot& slot = slots_[i];
+    VkCommandPoolCreateInfo cmd_pool_info{};
+    cmd_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cmd_pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    cmd_pool_info.queueFamilyIndex = vulkan_device_->queue_family_graphics_compute();
+    if (dfn.vkCreateCommandPool(device, &cmd_pool_info, nullptr, &slot.pool) != VK_SUCCESS) {
+      REXLOG_ERROR("NativeRenderer: Failed to create a command pool");
+      return false;
+    }
+    VkCommandBufferAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    alloc_info.commandPool = slot.pool;
+    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc_info.commandBufferCount = 1;
+    if (dfn.vkAllocateCommandBuffers(device, &alloc_info, &slot.cmd) != VK_SUCCESS) {
+      REXLOG_ERROR("NativeRenderer: Failed to allocate a command buffer");
+      return false;
+    }
+
+    std::array<VkDescriptorPoolSize, 4> transient_sizes{};
+    transient_sizes[0] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 32768};
+    transient_sizes[1] = {VK_DESCRIPTOR_TYPE_SAMPLER, 32768};
+    transient_sizes[2] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16};
+    transient_sizes[3] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16};
+    VkDescriptorPoolCreateInfo transient_info{};
+    transient_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    transient_info.maxSets = 8192;
+    transient_info.poolSizeCount = uint32_t(transient_sizes.size());
+    transient_info.pPoolSizes = transient_sizes.data();
+    if (dfn.vkCreateDescriptorPool(device, &transient_info, nullptr, &slot.transient_pool) !=
+        VK_SUCCESS) {
+      REXLOG_ERROR("NativeRenderer: Failed to create a transient descriptor pool");
+      return false;
+    }
+
+    VkDescriptorSetLayout layouts[2] = {pipeline_cache_->shared_memory_layout(),
+                                        pipeline_cache_->constants_layout()};
+    VkDescriptorSet sets[2] = {};
+    VkDescriptorSetAllocateInfo set_info{};
+    set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    set_info.descriptorPool = persistent_pool_;
+    set_info.descriptorSetCount = 2;
+    set_info.pSetLayouts = layouts;
+    if (dfn.vkAllocateDescriptorSets(device, &set_info, sets) != VK_SUCCESS) {
+      REXLOG_ERROR("NativeRenderer: Failed to allocate persistent descriptor sets");
+      return false;
+    }
+    slot.shared_memory_set = sets[0];
+    slot.constants_set = sets[1];
+
+    const VkBuffer ring = buffer_manager_->slot_buffer(i);
+    std::vector<VkDescriptorBufferInfo> shared_infos(shared_count);
+    const VkDeviceSize shared_range =
+        std::min<VkDeviceSize>(kRingSlotSize, vulkan_device_->properties().maxStorageBufferRange);
+    for (auto& info : shared_infos) {
+      info.buffer = ring;
+      info.offset = 0;
+      info.range = shared_range;
+    }
+    std::array<VkDescriptorBufferInfo, SpirvShaderTranslator::kConstantBufferCount> const_infos{};
+    for (uint32_t c = 0; c < SpirvShaderTranslator::kConstantBufferCount; ++c) {
+      const_infos[c].buffer = ring;
+      const_infos[c].offset = 0;
+      const_infos[c].range = constant_ranges[c];
+    }
+    std::array<VkWriteDescriptorSet, 1 + SpirvShaderTranslator::kConstantBufferCount> writes{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = slot.shared_memory_set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = shared_count;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[0].pBufferInfo = shared_infos.data();
+    for (uint32_t c = 0; c < SpirvShaderTranslator::kConstantBufferCount; ++c) {
+      VkWriteDescriptorSet& w = writes[1u + c];
+      w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      w.dstSet = slot.constants_set;
+      w.dstBinding = c;
+      w.descriptorCount = 1;
+      w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+      w.pBufferInfo = &const_infos[c];
+    }
+    dfn.vkUpdateDescriptorSets(device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+  }
+  return true;
+}
+
+bool NativeRenderer::CreateNullImages() {
+  const auto& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  auto create = [&](NullImage& out, VkImageType type, VkImageViewType view_type, uint32_t layers,
+                    VkImageCreateFlags flags) -> bool {
+    VkImageCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    info.flags = flags;
+    info.imageType = type;
+    info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    info.extent = {1, 1, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = layers;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!rex::ui::vulkan::util::CreateDedicatedAllocationImage(
+            vulkan_device_, info, rex::ui::vulkan::util::MemoryPurpose::kDeviceLocal, out.image,
+            out.memory)) {
+      return false;
+    }
+    VkImageViewCreateInfo view_info{};
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = out.image;
+    view_info.viewType = view_type;
+    view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    view_info.subresourceRange = rex::ui::vulkan::util::InitializeSubresourceRange();
+    return dfn.vkCreateImageView(device, &view_info, nullptr, &out.view) == VK_SUCCESS;
+  };
+  if (!create(null_2d_array_, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1, 0) ||
+      !create(null_3d_, VK_IMAGE_TYPE_3D, VK_IMAGE_VIEW_TYPE_3D, 1, 0) ||
+      !create(null_cube_, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE, 6,
+              VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)) {
+    REXLOG_ERROR("NativeRenderer: Failed to create null texture images");
+    return false;
+  }
+  null_images_initialized_ = false;
+  return true;
+}
+
+bool NativeRenderer::CreatePresentPipeline() {
+  const auto& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+  bindings[0].binding = 0;
+  bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  bindings[0].descriptorCount = 1;
+  bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  bindings[1].binding = 1;
+  bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  bindings[1].descriptorCount = 1;
+  bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  VkDescriptorSetLayoutCreateInfo set_info{};
+  set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+  set_info.bindingCount = uint32_t(bindings.size());
+  set_info.pBindings = bindings.data();
+  if (dfn.vkCreateDescriptorSetLayout(device, &set_info, nullptr, &present_set_layout_) !=
+      VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: Failed to create the present descriptor set layout");
+    return false;
+  }
+  VkPushConstantRange push{};
+  push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  push.size = sizeof(PresentPushConstants);
+  VkPipelineLayoutCreateInfo layout_info{};
+  layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  layout_info.setLayoutCount = 1;
+  layout_info.pSetLayouts = &present_set_layout_;
+  layout_info.pushConstantRangeCount = 1;
+  layout_info.pPushConstantRanges = &push;
+  if (dfn.vkCreatePipelineLayout(device, &layout_info, nullptr, &present_pipeline_layout_) !=
+      VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: Failed to create the present pipeline layout");
+    return false;
+  }
+  present_pipeline_ = rex::ui::vulkan::util::CreateComputePipeline(
+      vulkan_device_, present_pipeline_layout_, kPresentCs, sizeof(kPresentCs));
+  if (present_pipeline_ == VK_NULL_HANDLE) {
+    REXLOG_ERROR("NativeRenderer: Failed to create the present compute pipeline");
+    return false;
+  }
+  VkSamplerCreateInfo sampler_info{};
+  sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+  sampler_info.magFilter = VK_FILTER_NEAREST;
+  sampler_info.minFilter = VK_FILTER_NEAREST;
+  sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  sampler_info.maxLod = VK_LOD_CLAMP_NONE;
+  if (dfn.vkCreateSampler(device, &sampler_info, nullptr, &present_sampler_) != VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: Failed to create the present sampler");
+    return false;
+  }
   return true;
 }
 
@@ -247,37 +431,52 @@ void NativeRenderer::Shutdown() {
     return;
   }
 
+  if (cmd_open_) {
+    SubmitLocked();
+  }
   if (submission_tracker_) {
     submission_tracker_->AwaitAllSubmissionsCompletion();
   }
   if (texture_manager_) {
+    texture_manager_->SetPreRecordHook(nullptr);
     texture_manager_->Shutdown();
-  }
-  if (submission_tracker_) {
-    submission_tracker_->Shutdown();
-    submission_tracker_.reset();
   }
 
   const auto& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
 
-  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, clear_pipeline_);
+  if (render_target_manager_) {
+    render_target_manager_->Shutdown();
+  }
+  if (pipeline_cache_) {
+    pipeline_cache_->Shutdown();
+  }
+  if (buffer_manager_) {
+    buffer_manager_->Shutdown();
+  }
+  for (NullImage* img : {&null_2d_array_, &null_3d_, &null_cube_}) {
+    rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, img->view);
+    rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImage, device, img->image);
+    rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, img->memory);
+  }
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroySampler, device, present_sampler_);
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, present_pipeline_);
   rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
-                                              clear_pipeline_layout_);
-  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
-                                              clear_desc_pool_);
+                                              present_pipeline_layout_);
   rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
-                                              clear_desc_layout_);
-
-  for (FrameCommandSlot& slot : frame_slots_) {
+                                              present_set_layout_);
+  for (SubmissionSlot& slot : slots_) {
+    rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
+                                                slot.transient_pool);
     slot.cmd = VK_NULL_HANDLE;
     slot.submission_index = 0;
     rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyCommandPool, device, slot.pool);
   }
-  for (GuestOutputDescriptorSlot& dslot : clear_desc_slots_) {
-    dslot.set = VK_NULL_HANDLE;
-    dslot.bound_image_version = UINT64_MAX;
-    dslot.last_submission_index = 0;
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
+                                              persistent_pool_);
+  if (submission_tracker_) {
+    submission_tracker_->Shutdown();
+    submission_tracker_.reset();
   }
 
   pending_fences_.clear();
@@ -286,11 +485,226 @@ void NativeRenderer::Shutdown() {
   initialized_ = false;
 }
 
+// ---------------------------------------------------------------------------
+// Command buffer / submission management
+// ---------------------------------------------------------------------------
+
+bool NativeRenderer::BeginCommandsLocked() {
+  if (cmd_open_) {
+    return true;
+  }
+  if (!initialized_) {
+    return false;
+  }
+  const auto& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+
+  current_slot_ = (current_slot_ + 1) % kSubmissionSlotCount;
+  SubmissionSlot& slot = slots_[current_slot_];
+  if (slot.submission_index > 0) {
+    submission_tracker_->AwaitSubmissionCompletion(slot.submission_index);
+  }
+  if (dfn.vkResetCommandPool(device, slot.pool, 0) != VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: vkResetCommandPool failed");
+    return false;
+  }
+  if (dfn.vkResetDescriptorPool(device, slot.transient_pool, 0) != VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: vkResetDescriptorPool failed");
+    return false;
+  }
+  buffer_manager_->BeginSlot(current_slot_);
+  InvalidateConstantCachesLocked();
+
+  VkCommandBufferBeginInfo begin_info{};
+  begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  if (dfn.vkBeginCommandBuffer(slot.cmd, &begin_info) != VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: vkBeginCommandBuffer failed");
+    return false;
+  }
+  cmd_open_ = true;
+  open_submission_ = submission_tracker_->GetCurrentSubmission();
+  rendering_active_ = false;
+  active_color_ = nullptr;
+  active_depth_ = nullptr;
+
+  if (!null_images_initialized_) {
+    std::array<VkImageMemoryBarrier, 3> barriers{};
+    NullImage* imgs[3] = {&null_2d_array_, &null_3d_, &null_cube_};
+    for (uint32_t i = 0; i < 3; ++i) {
+      barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      barriers[i].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      barriers[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      barriers[i].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barriers[i].image = imgs[i]->image;
+      barriers[i].subresourceRange = rex::ui::vulkan::util::InitializeSubresourceRange();
+    }
+    dfn.vkCmdPipelineBarrier(slot.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                             uint32_t(barriers.size()), barriers.data());
+    VkClearColorValue zero{};
+    for (uint32_t i = 0; i < 3; ++i) {
+      dfn.vkCmdClearColorImage(slot.cmd, imgs[i]->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               &zero, 1, &barriers[i].subresourceRange);
+      barriers[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      barriers[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      barriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    dfn.vkCmdPipelineBarrier(slot.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
+                             uint32_t(barriers.size()), barriers.data());
+    null_images_initialized_ = true;
+  }
+  return true;
+}
+
+void NativeRenderer::EndRenderingLocked() {
+  if (!rendering_active_) {
+    return;
+  }
+  vulkan_device_->functions().vkCmdEndRendering(slots_[current_slot_].cmd);
+  rendering_active_ = false;
+}
+
+bool NativeRenderer::SubmitLocked() {
+  if (!cmd_open_) {
+    return true;
+  }
+  EndRenderingLocked();
+  const auto& dfn = vulkan_device_->functions();
+  SubmissionSlot& slot = slots_[current_slot_];
+  cmd_open_ = false;
+  active_color_ = nullptr;
+  active_depth_ = nullptr;
+  if (dfn.vkEndCommandBuffer(slot.cmd) != VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: vkEndCommandBuffer failed");
+    return false;
+  }
+  buffer_manager_->FlushSlot();
+
+  const uint64_t submission_index = submission_tracker_->GetCurrentSubmission();
+  auto fence_acq = submission_tracker_->AcquireFenceToAdvanceSubmission();
+  if (!fence_acq.fence()) {
+    fence_acq.SubmissionFailedOrDropped();
+    REXLOG_ERROR("NativeRenderer: failed to acquire a submission fence");
+    return false;
+  }
+  VkSubmitInfo submit_info{};
+  submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submit_info.commandBufferCount = 1;
+  submit_info.pCommandBuffers = &slot.cmd;
+  VkResult res;
+  {
+    const auto queue_acq =
+        vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+    res = dfn.vkQueueSubmit(queue_acq.queue(), 1, &submit_info, fence_acq.fence());
+  }
+  if (res != VK_SUCCESS) {
+    fence_acq.SubmissionFailedOrDropped();
+    REXLOG_ERROR("NativeRenderer: vkQueueSubmit failed ({})", int(res));
+    return false;
+  }
+  slot.submission_index = submission_index;
+  ++stats_.submissions;
+  return true;
+}
+
+void NativeRenderer::InvalidateConstantCachesLocked() {
+  for (ConstantUploadCache& cache : constant_caches_) {
+    cache.valid = false;
+  }
+}
+
+bool NativeRenderer::UploadConstantLocked(ConstantUploadCache& cache, const void* data,
+                                          size_t size, uint32_t& offset_out) {
+  if (cache.valid && cache.last_bytes.size() == size &&
+      std::memcmp(cache.last_bytes.data(), data, size) == 0) {
+    offset_out = uint32_t(cache.last_offset);
+    return true;
+  }
+  VkDeviceSize offset = 0;
+  uint8_t* dst = buffer_manager_->Allocate(std::max<size_t>(size, 16), uniform_alignment_, offset);
+  if (!dst) {
+    return false;
+  }
+  std::memcpy(dst, data, size);
+  cache.last_bytes.assign(static_cast<const uint8_t*>(data),
+                          static_cast<const uint8_t*>(data) + size);
+  cache.last_offset = offset;
+  cache.valid = true;
+  offset_out = uint32_t(offset);
+  return true;
+}
+
+bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, RenderTarget* depth) {
+  if (rendering_active_ && active_color_ == color && active_depth_ == depth) {
+    return true;
+  }
+  EndRenderingLocked();
+  VkCommandBuffer cmd = slots_[current_slot_].cmd;
+  if (color) {
+    render_target_manager_->TransitionToAttachment(*color, cmd);
+  }
+  if (depth) {
+    render_target_manager_->TransitionToAttachment(*depth, cmd);
+  }
+  uint32_t width = UINT32_MAX, height = UINT32_MAX;
+  for (RenderTarget* rt : {color, depth}) {
+    if (rt) {
+      width = std::min(width, rt->width);
+      height = std::min(height, rt->height);
+    }
+  }
+  if (width == UINT32_MAX) {
+    return false;
+  }
+  VkRenderingAttachmentInfo color_attachment{};
+  color_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+  VkRenderingAttachmentInfo depth_attachment{};
+  depth_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+  VkRenderingInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+  info.renderArea = {{0, 0}, {width, height}};
+  info.layerCount = 1;
+  if (color) {
+    color_attachment.imageView = color->view;
+    color_attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    color_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    info.colorAttachmentCount = 1;
+    info.pColorAttachments = &color_attachment;
+  }
+  if (depth) {
+    depth_attachment.imageView = depth->view;
+    depth_attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    info.pDepthAttachment = &depth_attachment;
+    info.pStencilAttachment = &depth_attachment;
+  }
+  vulkan_device_->functions().vkCmdBeginRendering(cmd, &info);
+  rendering_active_ = true;
+  active_color_ = color;
+  active_depth_ = depth;
+  render_area_ = info.renderArea;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Device, fences, constants
+// ---------------------------------------------------------------------------
+
 void NativeRenderer::OnCreateDevice(uint8_t* base, uint32_t device_addr) {
   if (!base || !IsPlausibleGuestAddr(device_addr)) {
     return;
   }
   device_addr_.store(device_addr, std::memory_order_release);
+
+  SetVertexShaderConstantF(base, 0u, device_addr + 1920u, 256u);
+  SetPixelShaderConstantF(base, 0u, device_addr + 6016u, 256u);
 
   std::lock_guard lock(gpu_mutex_);
   const uint32_t init_current = LoadGuestU32(base, device_addr + 11036u);
@@ -358,6 +772,10 @@ bool NativeRenderer::SubmitEmptyFenceSignalLocked() {
   if (!initialized_ || !vulkan_device_ || !submission_tracker_) {
     return false;
   }
+  if (cmd_open_) {
+    // The fence belongs to the open command buffer: flush it.
+    return SubmitLocked();
+  }
   const auto& dfn = vulkan_device_->functions();
   auto fence_acq = submission_tracker_->AcquireFenceToAdvanceSubmission();
   if (!fence_acq.fence()) {
@@ -372,6 +790,7 @@ bool NativeRenderer::SubmitEmptyFenceSignalLocked() {
   }
   if (res != VK_SUCCESS) {
     fence_acq.SubmissionFailedOrDropped();
+    REXLOG_ERROR("NativeRenderer: empty vkQueueSubmit failed ({})", int(res));
     return false;
   }
   return true;
@@ -414,7 +833,7 @@ uint32_t NativeRenderer::IsFencePending(uint8_t* base, uint32_t fence) {
     }
   }
 
-  // If the queried fence is waiting on an unsubmitted batch, flush a signal now so
+  // If the queried fence is waiting on an unsubmitted batch, flush it now so
   // callers polling IsFencePending without calling Swap/BlockOnFence make progress.
   if (submission_tracker_ && !pending_fences_.empty()) {
     const uint64_t cur_sub = submission_tracker_->GetCurrentSubmission();
@@ -483,8 +902,8 @@ void NativeRenderer::BlockUntilIdle(uint8_t* base, uint32_t dev) {
   std::lock_guard lock(gpu_mutex_);
   dev = ResolveDeviceAddr(base, dev);
   if (submission_tracker_) {
-    if (!pending_fences_.empty() &&
-        pending_fences_.back().second >= submission_tracker_->GetCurrentSubmission()) {
+    if (cmd_open_ || (!pending_fences_.empty() &&
+                      pending_fences_.back().second >= submission_tracker_->GetCurrentSubmission())) {
       SubmitEmptyFenceSignalLocked();
     }
     submission_tracker_->AwaitAllSubmissionsCompletion();
@@ -558,6 +977,12 @@ void NativeRenderer::SetPixelShaderConstantF(uint8_t* base, uint32_t start_reg, 
   }
 }
 
+void NativeRenderer::NotifyGuestBufferWrite() noexcept {
+  if (buffer_manager_) {
+    buffer_manager_->NotifyGuestBufferWrite();
+  }
+}
+
 void NativeRenderer::OnSetPredication(uint8_t* base, uint32_t dev, uint32_t predication_select,
                                       uint32_t caller_lr) {
   if (base && IsPlausibleGuestAddr(dev) && predication_select == 0u) {
@@ -595,65 +1020,56 @@ void NativeRenderer::RecordDeadPathTrap(const char* name, uint32_t func_addr, ui
   }
 }
 
-bool NativeRenderer::RefreshGuestOutputClear(
+// ---------------------------------------------------------------------------
+// Present
+// ---------------------------------------------------------------------------
+
+bool NativeRenderer::PresentLocked(
     rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& context, uint32_t width,
-    uint32_t height) {
+    uint32_t height, const TextureHandle* frontbuffer) {
+  if (!BeginCommandsLocked()) {
+    return false;
+  }
+  EndRenderingLocked();
   const auto& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
+  SubmissionSlot& slot = slots_[current_slot_];
+  VkCommandBuffer cmd = slot.cmd;
 
-  // Select next command slot and wait if it is still in flight on the GPU.
-  FrameCommandSlot& cmd_slot = frame_slots_[next_frame_slot_];
-  next_frame_slot_ = (next_frame_slot_ + 1) % kFrameSlotCount;
-  if (cmd_slot.submission_index > 0) {
-    submission_tracker_->AwaitSubmissionCompletion(cmd_slot.submission_index);
-  }
-
-  if (dfn.vkResetCommandPool(device, cmd_slot.pool, 0) != VK_SUCCESS) {
-    REXLOG_ERROR("NativeRenderer: Failed to reset frame command pool");
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  VkDescriptorSetAllocateInfo alloc_info{};
+  alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  alloc_info.descriptorPool = slot.transient_pool;
+  alloc_info.descriptorSetCount = 1;
+  alloc_info.pSetLayouts = &present_set_layout_;
+  if (dfn.vkAllocateDescriptorSets(device, &alloc_info, &set) != VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: failed to allocate the present descriptor set");
     return false;
   }
+  const bool has_source = frontbuffer && frontbuffer->is_valid &&
+                          frontbuffer->view_unsigned != VK_NULL_HANDLE &&
+                          frontbuffer->dimension ==
+                              rex::graphics::xenos::DataDimension::k2DOrStacked;
+  VkDescriptorImageInfo src_info{};
+  src_info.sampler = present_sampler_;
+  src_info.imageView = has_source ? frontbuffer->view_unsigned : null_2d_array_.view;
+  src_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  VkDescriptorImageInfo dst_info{};
+  dst_info.imageView = context.image_view();
+  dst_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+  std::array<VkWriteDescriptorSet, 2> writes{};
+  writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[0].dstSet = set;
+  writes[0].dstBinding = 0;
+  writes[0].descriptorCount = 1;
+  writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  writes[0].pImageInfo = &src_info;
+  writes[1] = writes[0];
+  writes[1].dstBinding = 1;
+  writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  writes[1].pImageInfo = &dst_info;
+  dfn.vkUpdateDescriptorSets(device, uint32_t(writes.size()), writes.data(), 0, nullptr);
 
-  VkCommandBufferBeginInfo begin_info{};
-  begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-  begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  if (dfn.vkBeginCommandBuffer(cmd_slot.cmd, &begin_info) != VK_SUCCESS) {
-    REXLOG_ERROR("NativeRenderer: Failed to begin frame command buffer");
-    return false;
-  }
-
-  // Find a descriptor set matching this guest output image version, or update the oldest free one.
-  GuestOutputDescriptorSlot* desc_slot = nullptr;
-  for (GuestOutputDescriptorSlot& candidate : clear_desc_slots_) {
-    if (candidate.bound_image_version == context.image_version()) {
-      desc_slot = &candidate;
-      break;
-    }
-  }
-  if (!desc_slot) {
-    desc_slot = &clear_desc_slots_[next_desc_slot_];
-    next_desc_slot_ = (next_desc_slot_ + 1) % kFrameSlotCount;
-    if (desc_slot->last_submission_index > 0) {
-      submission_tracker_->AwaitSubmissionCompletion(desc_slot->last_submission_index);
-    }
-
-    VkDescriptorImageInfo img_info{};
-    img_info.sampler = VK_NULL_HANDLE;
-    img_info.imageView = context.image_view();
-    img_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-    VkWriteDescriptorSet write{};
-    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    write.dstSet = desc_slot->set;
-    write.dstBinding = 0;
-    write.dstArrayElement = 0;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    write.pImageInfo = &img_info;
-    dfn.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
-    desc_slot->bound_image_version = context.image_version();
-  }
-
-  // Transition guest output image -> VK_IMAGE_LAYOUT_GENERAL for compute imageStore.
   VkImageMemoryBarrier to_general{};
   to_general.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
   to_general.srcAccessMask =
@@ -669,75 +1085,44 @@ bool NativeRenderer::RefreshGuestOutputClear(
   to_general.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   to_general.image = context.image();
   to_general.subresourceRange = rex::ui::vulkan::util::InitializeSubresourceRange();
-
   const VkPipelineStageFlags acquire_src_stage =
       context.image_ever_written_previously()
           ? VkPipelineStageFlags(rex::ui::vulkan::VulkanPresenter::kGuestOutputInternalStageMask)
           : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-  dfn.vkCmdPipelineBarrier(cmd_slot.cmd, acquire_src_stage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                           0, nullptr, 0, nullptr, 1, &to_general);
+  dfn.vkCmdPipelineBarrier(cmd, acquire_src_stage | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                           &to_general);
 
-  dfn.vkCmdBindPipeline(cmd_slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, clear_pipeline_);
-  dfn.vkCmdBindDescriptorSets(cmd_slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, clear_pipeline_layout_,
-                              0, 1, &desc_slot->set, 0, nullptr);
-
-  ClearPushConstants pc{};
-  std::memcpy(pc.clear_color, kM0ClearColor, sizeof(kM0ClearColor));
+  dfn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, present_pipeline_);
+  dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, present_pipeline_layout_, 0, 1,
+                              &set, 0, nullptr);
+  PresentPushConstants pc{};
+  std::memcpy(pc.fallback_color, kFallbackClearColor, sizeof(kFallbackClearColor));
   pc.extent[0] = width;
   pc.extent[1] = height;
-  dfn.vkCmdPushConstants(cmd_slot.cmd, clear_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                         sizeof(pc), &pc);
+  pc.src_extent[0] = has_source ? frontbuffer->width : 0u;
+  pc.src_extent[1] = has_source ? frontbuffer->height : 0u;
+  dfn.vkCmdPushConstants(cmd, present_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc),
+                         &pc);
+  dfn.vkCmdDispatch(cmd, (width + 15u) / 16u, (height + 7u) / 8u, 1u);
 
-  dfn.vkCmdDispatch(cmd_slot.cmd, (width + 15u) / 16u, (height + 7u) / 8u, 1u);
-
-  // Transition guest output image -> kGuestOutputInternalLayout for VulkanPresenter sampling.
-  VkImageMemoryBarrier to_present{};
-  to_present.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  VkImageMemoryBarrier to_present = to_general;
   to_present.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   to_present.dstAccessMask = rex::ui::vulkan::VulkanPresenter::kGuestOutputInternalAccessMask;
   to_present.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
   to_present.newLayout = rex::ui::vulkan::VulkanPresenter::kGuestOutputInternalLayout;
-  to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  to_present.image = context.image();
-  to_present.subresourceRange = rex::ui::vulkan::util::InitializeSubresourceRange();
+  dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           rex::ui::vulkan::VulkanPresenter::kGuestOutputInternalStageMask, 0, 0,
+                           nullptr, 0, nullptr, 1, &to_present);
 
-  dfn.vkCmdPipelineBarrier(
-      cmd_slot.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-      rex::ui::vulkan::VulkanPresenter::kGuestOutputInternalStageMask, 0, 0, nullptr, 0, nullptr, 1,
-      &to_present);
-
-  if (dfn.vkEndCommandBuffer(cmd_slot.cmd) != VK_SUCCESS) {
-    REXLOG_ERROR("NativeRenderer: Failed to end frame command buffer");
+  if (!SubmitLocked()) {
     return false;
   }
-
-  const uint64_t sub_idx = submission_tracker_->GetCurrentSubmission();
-  auto fence_acq = submission_tracker_->AcquireFenceToAdvanceSubmission();
-  if (!fence_acq.fence()) {
-    fence_acq.SubmissionFailedOrDropped();
-    return false;
+  if (has_source) {
+    ++stats_.presents_frontbuffer;
+  } else {
+    ++stats_.presents_fallback;
   }
-
-  VkSubmitInfo submit_info{};
-  submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-  submit_info.commandBufferCount = 1;
-  submit_info.pCommandBuffers = &cmd_slot.cmd;
-
-  VkResult submit_res;
-  {
-    const auto queue_acq =
-        vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
-    submit_res = dfn.vkQueueSubmit(queue_acq.queue(), 1, &submit_info, fence_acq.fence());
-  }
-  if (submit_res != VK_SUCCESS) {
-    REXLOG_ERROR("NativeRenderer: vkQueueSubmit failed ({})", int(submit_res));
-    fence_acq.SubmissionFailedOrDropped();
-    return false;
-  }
-
-  cmd_slot.submission_index = sub_idx;
-  desc_slot->last_submission_index = sub_idx;
   context.SetIs8bpc(true);
   return true;
 }
@@ -752,6 +1137,8 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
 
   uint32_t fb_w = display_w;
   uint32_t fb_h = display_h;
+  rex::graphics::xenos::xe_gpu_texture_fetch_t fb_fetch{};
+  bool has_fb_fetch = false;
   if (base && IsPlausibleGuestAddr(frontbuffer)) {
     // GPUTEXTURE_FETCH_CONSTANT lives at pTexture + 28; dword_2 (+36) packs width-1 / height-1.
     const uint32_t d2 = LoadGuestU32(base, frontbuffer + 36u);
@@ -761,34 +1148,44 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
       fb_w = w;
       fb_h = h;
     }
+    fb_fetch = TextureManager::ReadFetchConstantFromD3DTexture(base, frontbuffer);
+    has_fb_fetch = true;
   }
 
   std::lock_guard lock(gpu_mutex_);
   dev = ResolveDeviceAddr(base, dev);
-  if (texture_manager_) {
-    texture_manager_->BeginFrame();
-  }
   const uint32_t swap_fence = current_fence_++;
   last_inserted_fence_ = swap_fence;
   const uint64_t pre_swap_sub =
       submission_tracker_ ? submission_tracker_->GetCurrentSubmission() : 0;
 
   if (initialized_ && presenter_) {
+    TextureHandle fb_handle{};
+    bool fb_valid = false;
+    if (has_fb_fetch && texture_manager_ && texture_manager_->IsGpuResident(fb_fetch) &&
+        BeginCommandsLocked()) {
+      fb_handle = texture_manager_->ResolveFetchConstant(fb_fetch, slots_[current_slot_].cmd,
+                                                         open_submission_);
+      fb_valid = fb_handle.is_valid;
+    }
     presenter_->RefreshGuestOutput(
         fb_w, fb_h, display_w, display_h,
-        [this, fb_w, fb_h](rex::ui::Presenter::GuestOutputRefreshContext& context) {
+        [this, fb_w, fb_h, fb_valid, &fb_handle](
+            rex::ui::Presenter::GuestOutputRefreshContext& context) {
           auto& vk_ctx = static_cast<
               rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext&>(context);
-          return RefreshGuestOutputClear(vk_ctx, fb_w, fb_h);
+          return PresentLocked(vk_ctx, fb_w, fb_h, fb_valid ? &fb_handle : nullptr);
         });
+  }
+  // Submit anything still open (e.g. RefreshGuestOutput skipped the refresher).
+  if (cmd_open_) {
+    SubmitLocked();
   }
 
   if (submission_tracker_) {
     const uint64_t post_swap_sub = submission_tracker_->GetCurrentSubmission();
-    // Associate swap_fence with the submission just made (or submit a lightweight fence if
-    // RefreshGuestOutput skipped calling the refresher while minimized/disconnected).
     if (post_swap_sub > pre_swap_sub) {
-      pending_fences_.emplace_back(swap_fence, pre_swap_sub);
+      pending_fences_.emplace_back(swap_fence, post_swap_sub - 1);
     } else if (SubmitEmptyFenceSignalLocked()) {
       pending_fences_.emplace_back(swap_fence, pre_swap_sub);
     } else {
@@ -802,7 +1199,27 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
   if (base && IsPlausibleGuestAddr(dev)) {
     StoreGuestU32(base, dev + 15344u, swap_fence);
   }
-  swap_count_.fetch_add(1, std::memory_order_relaxed);
+  if (texture_manager_) {
+    texture_manager_->BeginFrame();
+  }
+  if (frame_draws_) {
+    ++frame_index_;
+  }
+  frame_draws_ = 0;
+  const uint64_t swaps = swap_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+  if ((swaps % 600u) == 0u) {
+    REXLOG_INFO(
+        "NativeRenderer: swaps={} draws={} (ok={} no_shader={} no_raster={} unsupported_prim={} "
+        "failed={} oos={}) clears={} resolves={} (failed={}) submissions={} present(fb={} "
+        "fallback={}) pipelines={} rts={} ring_hw={} KiB",
+        swaps, stats_.draws_total, stats_.draws_done, stats_.draws_no_shader,
+        stats_.draws_no_rasterization, stats_.draws_unsupported_prim, stats_.draws_failed,
+        stats_.draws_out_of_space, stats_.clears, stats_.resolves, stats_.resolves_failed,
+        stats_.submissions, stats_.presents_frontbuffer, stats_.presents_fallback,
+        pipeline_cache_ ? pipeline_cache_->pipeline_count() : 0,
+        render_target_manager_ ? render_target_manager_->count() : 0,
+        buffer_manager_ ? (buffer_manager_->high_watermark() >> 10) : 0);
+  }
 }
 
 void NativeRenderer::OnCreateShaderForTest(bool is_pixel, uint8_t* base, uint32_t func_addr) {
@@ -828,6 +1245,38 @@ void NativeRenderer::LogSummary() const {
         predication_r4_counts_.size());
     for (const auto& [val, count] : predication_r4_counts_) {
       REXLOG_INFO("  SetPredication r4=0x{:08X}: {} calls", val, count);
+    }
+  }
+  {
+    std::lock_guard lock(gpu_mutex_);
+    REXLOG_INFO(
+        "NativeRenderer draw summary: draws={} ok={} no_shader={} no_raster={} "
+        "unsupported_prim={} failed={} out_of_space={} clears={} resolves={} (failed={}) "
+        "submissions={} present_fb={} present_fallback={}",
+        stats_.draws_total, stats_.draws_done, stats_.draws_no_shader,
+        stats_.draws_no_rasterization, stats_.draws_unsupported_prim, stats_.draws_failed,
+        stats_.draws_out_of_space, stats_.clears, stats_.resolves, stats_.resolves_failed,
+        stats_.submissions, stats_.presents_frontbuffer, stats_.presents_fallback);
+    for (size_t i = 0; i < stats_.prim_counts.size(); ++i) {
+      if (stats_.prim_counts[i]) {
+        REXLOG_INFO("  prim type {}: {} draws", i, stats_.prim_counts[i]);
+      }
+    }
+    if (buffer_manager_) {
+      REXLOG_INFO("  ring: uploaded={} MiB dedup_hits={} high_watermark={} KiB",
+                  buffer_manager_->bytes_uploaded_total() >> 20,
+                  buffer_manager_->dedup_hits_total(), buffer_manager_->high_watermark() >> 10);
+    }
+    if (pipeline_cache_) {
+      REXLOG_INFO("  pipelines={} pipeline_failures={}", pipeline_cache_->pipeline_count(),
+                  pipeline_cache_->pipeline_failures());
+    }
+    if (render_target_manager_) {
+      render_target_manager_->LogSummary();
+    }
+    if (texture_manager_) {
+      REXLOG_INFO("  resolve copies={} resolve failures={}", texture_manager_->resolve_copies(),
+                  texture_manager_->resolve_failures());
     }
   }
 
@@ -868,6 +1317,10 @@ void NativeRenderer::OnDrawForTextureDump(uint8_t* base, uint32_t dev) {
       memory_ = gs->memory();
       texture_manager_->SetMemory(memory_);
     }
+  }
+  // The dump path uses internal submissions; flush ours first to keep ordering.
+  if (cmd_open_) {
+    SubmitLocked();
   }
   texture_manager_->InspectAndDumpBoundTextures(base, ResolveDeviceAddr(base, dev));
 }

@@ -1,0 +1,1114 @@
+// ssx - Native Vulkan D3D9 HLE renderer: draws, clears and resolves (Milestone M1 part C).
+//
+// Per draw:
+//   1. StateDecoder copies the D3DDevice shadow registers into a RegisterFile.
+//   2. ShaderManager returns the patched VS / PS SPIR-V (+ SQ_PROGRAM_CNTL etc.).
+//   3. Render targets are looked up from RB_SURFACE_INFO / RB_COLOR_INFO /
+//      RB_DEPTH_INFO + the bound D3DSurface size.
+//   4. Textures are resolved through TextureManager (uploads may end dynamic
+//      rendering), samplers / descriptor sets are built.
+//   5. Vertex ranges referenced by the VS vertex fetch constants are copied into
+//      the per-submission ring (bound as xe_shared_memory) and the fetch
+//      constants rewritten to ring offsets; indices are byte-swapped / expanded.
+//   6. Constant UBOs are written, dynamic rendering begun and the draw recorded.
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <optional>
+
+#include <rex/graphics/pipeline/texture/util.h>
+#include <rex/graphics/util/draw.h>
+#include <rex/logging.h>
+#include <rex/math.h>
+#include <rex/memory/utils.h>
+
+#include "native_renderer/native_graphics_system.h"
+#include "native_renderer/native_renderer.h"
+
+namespace ssx::native {
+
+namespace xenos = rex::graphics::xenos;
+namespace reg = rex::graphics::reg;
+namespace draw_util = rex::graphics::draw_util;
+namespace texture_util = rex::graphics::texture_util;
+using rex::graphics::SpirvShader;
+using rex::graphics::SpirvShaderTranslator;
+
+namespace {
+
+inline bool IsPlausibleGuestAddr(uint32_t addr) noexcept { return addr >= 0x10000u; }
+
+inline uint32_t LoadGuestU32(uint8_t* base, uint32_t addr) noexcept {
+  return rex::memory::load_and_swap<uint32_t>(rex::memory::GuestPtr<const void*>(base, addr));
+}
+
+inline float LoadGuestF32(uint8_t* base, uint32_t addr) noexcept {
+  return std::bit_cast<float>(LoadGuestU32(base, addr));
+}
+
+// Guest virtual (0xA0000000+ / 0xE0000000+) or physical address -> physical.
+inline uint32_t GuestToPhysical(uint32_t addr) noexcept {
+  return (addr & 0x1FFFFFFFu) + (((addr >> 20) >= 0xE00u) ? 0x1000u : 0u);
+}
+
+VkPrimitiveTopology HostTopology(xenos::PrimitiveType prim) {
+  switch (prim) {
+    case xenos::PrimitiveType::kPointList:
+      return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    case xenos::PrimitiveType::kLineList:
+      return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+    case xenos::PrimitiveType::kLineStrip:
+      return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+    case xenos::PrimitiveType::kTriangleStrip:
+      return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    default:
+      return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  }
+}
+
+bool IsPrimitiveSupported(xenos::PrimitiveType prim) {
+  switch (prim) {
+    case xenos::PrimitiveType::kLineList:
+    case xenos::PrimitiveType::kLineStrip:
+    case xenos::PrimitiveType::kLineLoop:
+    case xenos::PrimitiveType::kTriangleList:
+    case xenos::PrimitiveType::kTriangleFan:
+    case xenos::PrimitiveType::kTriangleStrip:
+    case xenos::PrimitiveType::kQuadList:
+      return true;
+    default:
+      // Point sprites and rectangle lists need geometry expansion (M2+).
+      return false;
+  }
+}
+
+VkBlendFactor ToVkBlendFactor(xenos::BlendFactor f) {
+  static const VkBlendFactor kMap[32] = {
+      VK_BLEND_FACTOR_ZERO,
+      VK_BLEND_FACTOR_ONE,
+      VK_BLEND_FACTOR_ZERO,
+      VK_BLEND_FACTOR_ZERO,
+      VK_BLEND_FACTOR_SRC_COLOR,
+      VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+      VK_BLEND_FACTOR_SRC_ALPHA,
+      VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+      VK_BLEND_FACTOR_DST_COLOR,
+      VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+      VK_BLEND_FACTOR_DST_ALPHA,
+      VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+      VK_BLEND_FACTOR_CONSTANT_COLOR,
+      VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+      VK_BLEND_FACTOR_CONSTANT_ALPHA,
+      VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA,
+      VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+  };
+  return kMap[uint32_t(f) & 31];
+}
+
+VkBlendOp ToVkBlendOp(xenos::BlendOp op) {
+  switch (op) {
+    case xenos::BlendOp::kSubtract:
+      return VK_BLEND_OP_SUBTRACT;
+    case xenos::BlendOp::kMin:
+      return VK_BLEND_OP_MIN;
+    case xenos::BlendOp::kMax:
+      return VK_BLEND_OP_MAX;
+    case xenos::BlendOp::kRevSubtract:
+      return VK_BLEND_OP_REVERSE_SUBTRACT;
+    default:
+      return VK_BLEND_OP_ADD;
+  }
+}
+
+SamplerKey BuildSamplerKey(const xenos::xe_gpu_texture_fetch_t& fetch,
+                           const SpirvShader::SamplerBinding& binding,
+                           const rex::ui::vulkan::VulkanDevice::Properties& props) {
+  SamplerKey key;
+  xenos::ClampMode cx, cy, cz;
+  texture_util::GetClampModesForDimension(fetch, cx, cy, cz);
+  auto normalize = [&](xenos::ClampMode m) {
+    if (m == xenos::ClampMode::kClampToHalfway) {
+      return xenos::ClampMode::kClampToEdge;
+    }
+    if (m == xenos::ClampMode::kMirrorClampToEdge || m == xenos::ClampMode::kMirrorClampToHalfway ||
+        m == xenos::ClampMode::kMirrorClampToBorder) {
+      return props.samplerMirrorClampToEdge ? xenos::ClampMode::kMirrorClampToEdge
+                                            : xenos::ClampMode::kMirroredRepeat;
+    }
+    return m;
+  };
+  cx = normalize(cx);
+  cy = normalize(cy);
+  cz = normalize(cz);
+  key.clamp_x = uint32_t(cx);
+  key.clamp_y = uint32_t(cy);
+  key.clamp_z = uint32_t(cz);
+  key.border_color = (xenos::ClampModeUsesBorder(cx) || xenos::ClampModeUsesBorder(cy) ||
+                      xenos::ClampModeUsesBorder(cz))
+                         ? uint32_t(fetch.border_color)
+                         : uint32_t(xenos::BorderColor::k_ABGR_Black);
+  const xenos::TextureFilter mag = binding.mag_filter == xenos::TextureFilter::kUseFetchConst
+                                       ? fetch.mag_filter
+                                       : binding.mag_filter;
+  const xenos::TextureFilter min = binding.min_filter == xenos::TextureFilter::kUseFetchConst
+                                       ? fetch.min_filter
+                                       : binding.min_filter;
+  const xenos::TextureFilter mip = binding.mip_filter == xenos::TextureFilter::kUseFetchConst
+                                       ? fetch.mip_filter
+                                       : binding.mip_filter;
+  xenos::AnisoFilter aniso = binding.aniso_filter == xenos::AnisoFilter::kUseFetchConst
+                                 ? fetch.aniso_filter
+                                 : binding.aniso_filter;
+  key.mag_linear = mag == xenos::TextureFilter::kLinear;
+  key.min_linear = min == xenos::TextureFilter::kLinear;
+  key.mip_linear = mip == xenos::TextureFilter::kLinear;
+  key.mip_base_map = mip == xenos::TextureFilter::kBaseMap;
+  uint32_t mip_min_level = 0, mip_max_level = 0;
+  texture_util::GetSubresourcesFromFetchConstant(fetch, nullptr, nullptr, nullptr, nullptr,
+                                                 nullptr, &mip_min_level, &mip_max_level);
+  key.mip_min_level = mip_min_level;
+  if (!props.samplerAnisotropy) {
+    aniso = xenos::AnisoFilter::kDisabled;
+  }
+  if (aniso != xenos::AnisoFilter::kDisabled && !key.mip_base_map) {
+    key.mag_linear = key.min_linear = key.mip_linear = 1;
+  } else {
+    aniso = xenos::AnisoFilter::kDisabled;
+  }
+  key.aniso = uint32_t(aniso);
+  return key;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Public entry points (called from d3d_hooks.cpp)
+// ---------------------------------------------------------------------------
+
+void NativeRenderer::DrawIndexed(uint8_t* base, uint32_t dev, uint32_t prim, int32_t base_vertex,
+                                 uint32_t start_index, uint32_t index_count) {
+  DrawRequest req;
+  req.base = base;
+  req.dev = dev;
+  req.kind = DrawKind::kIndexed;
+  req.prim = xenos::PrimitiveType(prim & 0x3Fu);
+  req.base_vertex = base_vertex;
+  req.start = start_index;
+  req.count = index_count;
+  std::lock_guard lock(gpu_mutex_);
+  ExecuteDrawLocked(req);
+}
+
+void NativeRenderer::DrawAuto(uint8_t* base, uint32_t dev, uint32_t prim, uint32_t start_vertex,
+                              uint32_t vertex_count) {
+  DrawRequest req;
+  req.base = base;
+  req.dev = dev;
+  req.kind = DrawKind::kAuto;
+  req.prim = xenos::PrimitiveType(prim & 0x3Fu);
+  req.base_vertex = int32_t(start_vertex);
+  req.start = start_vertex;
+  req.count = vertex_count;
+  std::lock_guard lock(gpu_mutex_);
+  ExecuteDrawLocked(req);
+}
+
+void NativeRenderer::DrawUP(uint8_t* base, uint32_t dev, uint32_t prim, uint32_t vertex_count,
+                            uint32_t data_addr, uint32_t stride) {
+  DrawRequest req;
+  req.base = base;
+  req.dev = dev;
+  req.kind = DrawKind::kUP;
+  req.prim = xenos::PrimitiveType(prim & 0x3Fu);
+  req.count = vertex_count;
+  req.up_data = data_addr;
+  req.up_stride = stride;
+  std::lock_guard lock(gpu_mutex_);
+  ExecuteDrawLocked(req);
+}
+
+bool NativeRenderer::ShouldLogDrawsLocked() const {
+  const int32_t frames = REXCVAR_GET(ssx_native_draw_log_frames);
+  return frames > 0 && frame_index_ < uint64_t(frames);
+}
+
+void NativeRenderer::ExecuteDrawLocked(const DrawRequest& req) {
+  ++stats_.draws_total;
+  ++stats_.prim_counts[uint32_t(req.prim) & 31u];
+  ++frame_draws_;
+  if (!initialized_ || !draws_supported_ || !REXCVAR_GET(ssx_native_draws) || !req.base ||
+      !req.count) {
+    return;
+  }
+  if (!memory_) {
+    if (auto* gs = NativeGraphicsSystem::Instance()) {
+      memory_ = gs->memory();
+      if (texture_manager_) {
+        texture_manager_->SetMemory(memory_);
+      }
+    }
+    if (!memory_) {
+      return;
+    }
+  }
+  const uint32_t dev = ResolveDeviceAddr(req.base, req.dev);
+  if (!IsPlausibleGuestAddr(dev)) {
+    return;
+  }
+  for (uint32_t attempt = 0; attempt < 2; ++attempt) {
+    const DrawResult result = TryDrawLocked(req, dev);
+    if (result == DrawResult::kOutOfSpace) {
+      if (attempt == 0) {
+        SubmitLocked();
+        continue;
+      }
+      ++stats_.draws_out_of_space;
+    } else if (result == DrawResult::kDone) {
+      ++stats_.draws_done;
+    } else if (result == DrawResult::kFailed) {
+      ++stats_.draws_failed;
+    }
+    break;
+  }
+}
+
+bool NativeRenderer::GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev,
+                                                 RenderTarget*& color_out,
+                                                 RenderTarget*& depth_out) {
+  color_out = nullptr;
+  depth_out = nullptr;
+  const auto& regs = state_decoder_->regs();
+  const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  const uint32_t pitch = surface_info.surface_pitch;
+  if (pitch == 0) {
+    return false;
+  }
+  VkCommandBuffer cmd = slots_[current_slot_].cmd;
+  auto get_or_create = [&](const RenderTargetKey& key) -> RenderTarget* {
+    if (RenderTarget* rt = render_target_manager_->Find(key)) {
+      return rt;
+    }
+    EndRenderingLocked();
+    return render_target_manager_->GetOrCreate(key, cmd);
+  };
+  auto clamp_size = [&](SurfaceSize size) {
+    if (size.width == 0 || size.width > 8192u) {
+      size.width = pitch;
+    }
+    if (size.height == 0 || size.height > 8192u) {
+      size.height = 720u;
+    }
+    return size;
+  };
+  const uint32_t rt0 = LoadGuestU32(base, dev + dev_offsets::kRenderTarget0);
+  if (IsPlausibleGuestAddr(rt0)) {
+    const SurfaceSize size = clamp_size(StateDecoder::ReadSurfaceSize(base, rt0));
+    const auto color_info = regs.Get<reg::RB_COLOR_INFO>();
+    RenderTargetKey key;
+    key.edram_base = color_info.color_base;
+    key.pitch = pitch;
+    key.format = uint32_t(color_info.color_format);
+    key.msaa = uint32_t(surface_info.msaa_samples);
+    key.is_depth = 0;
+    key.width = size.width;
+    key.height = size.height;
+    color_out = get_or_create(key);
+  }
+  const uint32_t ds = LoadGuestU32(base, dev + dev_offsets::kDepthStencil);
+  if (IsPlausibleGuestAddr(ds)) {
+    const SurfaceSize size = clamp_size(StateDecoder::ReadSurfaceSize(base, ds));
+    const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+    RenderTargetKey key;
+    key.edram_base = depth_info.depth_base;
+    key.pitch = pitch;
+    key.format = uint32_t(depth_info.depth_format);
+    key.msaa = uint32_t(surface_info.msaa_samples);
+    key.is_depth = 1;
+    key.width = size.width;
+    key.height = size.height;
+    depth_out = get_or_create(key);
+  }
+  if (color_out && depth_out &&
+      (color_out->samples != depth_out->samples || depth_out->width < color_out->width ||
+       depth_out->height < color_out->height)) {
+    // A stale / differently-sized DS from another pass can't share the render
+    // area with this color target: render color only.
+    if (warned_keys_.insert(0x200000000ull | (uint64_t(color_out->width) << 16) |
+                            depth_out->width).second) {
+      REXLOG_WARN("NativeRenderer: RT {}x{} ({}x) / DS {}x{} ({}x) mismatch, ignoring DS",
+                  color_out->width, color_out->height, uint32_t(color_out->samples),
+                  depth_out->width, depth_out->height, uint32_t(depth_out->samples));
+    }
+    depth_out = nullptr;
+  }
+  return color_out || depth_out;
+}
+
+NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req, uint32_t dev) {
+  uint8_t* base = req.base;
+  StateDecoder& sd = *state_decoder_;
+  const auto& props = vulkan_device_->properties();
+  const auto& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  const bool log_draw = ShouldLogDrawsLocked();
+
+  if (!IsPrimitiveSupported(req.prim)) {
+    ++stats_.draws_unsupported_prim;
+    if (warned_keys_.insert(0x100000000ull | uint32_t(req.prim)).second) {
+      REXLOG_WARN("NativeRenderer: unsupported primitive type {} (draw skipped)",
+                  uint32_t(req.prim));
+    }
+    return DrawResult::kSkipped;
+  }
+
+  sd.Load(base, dev);
+
+  std::optional<uint8_t> override_stride;
+  if (req.kind == DrawKind::kUP) {
+    override_stride = uint8_t((req.up_stride >> 2) & 0xFFu);
+  }
+  TranslatedShader vs, ps;
+  if (!ShaderManager::Get().ResolveDrawShaders(base, dev, req.prim, override_stride, vs, ps) ||
+      !vs.valid() || !vs.shader || !ps.valid()) {
+    ++stats_.draws_no_shader;
+    return DrawResult::kSkipped;
+  }
+
+  // Index buffer header (needed for the index size in VGT_DRAW_INITIATOR).
+  bool index_32bit = false;
+  uint32_t ib_common = 0, ib_addr = 0;
+  if (req.kind == DrawKind::kIndexed) {
+    const uint32_t ib = LoadGuestU32(base, dev + dev_offsets::kIndexBuffer);
+    if (!IsPlausibleGuestAddr(ib)) {
+      ++stats_.draws_failed;
+      return DrawResult::kSkipped;
+    }
+    ib_common = LoadGuestU32(base, ib);
+    ib_addr = LoadGuestU32(base, ib + 24u);
+    index_32bit = (ib_common & 0x80000000u) != 0;
+  }
+  const int32_t vertex_base_index =
+      req.kind == DrawKind::kUP ? 0
+      : req.kind == DrawKind::kAuto ? int32_t(req.start)
+                                    : req.base_vertex;
+  sd.SetDrawRegisters(req.prim, index_32bit, vertex_base_index, vs.sq_program_cntl,
+                      vs.sq_context_misc, vs.sq_interpolator_cntl);
+  const rex::graphics::RegisterFile& regs = sd.regs();
+
+  const bool primitive_polygonal = draw_util::IsPrimitivePolygonal(regs);
+  if (!draw_util::IsRasterizationPotentiallyDone(regs, primitive_polygonal)) {
+    ++stats_.draws_no_rasterization;
+    return DrawResult::kSkipped;
+  }
+  const reg::RB_DEPTHCONTROL normalized_depth = draw_util::GetNormalizedDepthControl(regs);
+  const uint32_t color_mask =
+      ps.shader ? draw_util::GetNormalizedColorMask(regs, ps.shader->writes_color_targets()) : 0;
+
+  if (!BeginCommandsLocked()) {
+    return DrawResult::kFailed;
+  }
+  SubmissionSlot& slot = slots_[current_slot_];
+  VkCommandBuffer cmd = slot.cmd;
+
+  RenderTarget* color_rt = nullptr;
+  RenderTarget* depth_rt = nullptr;
+  if (!GetBoundRenderTargetsLocked(base, dev, color_rt, depth_rt)) {
+    ++stats_.draws_no_rasterization;
+    return DrawResult::kSkipped;
+  }
+
+  // --- Textures and samplers -------------------------------------------------
+  struct StageBindings {
+    std::vector<VkDescriptorImageInfo> images;
+    std::vector<VkDescriptorImageInfo> samplers;
+  };
+  StageBindings stage_bindings[2];
+  uint32_t used_texture_mask = 0;
+  StateDecoder::SystemConstantInputs sys_in;
+  sys_in.image_view_format_swizzle = props.imageViewFormatSwizzle;
+  const TranslatedShader* stages[2] = {&vs, &ps};
+  for (uint32_t s = 0; s < 2; ++s) {
+    const SpirvShader* shader = stages[s]->shader;
+    if (!shader) {
+      continue;
+    }
+    for (const auto& tb : shader->GetTextureBindingsAfterTranslation()) {
+      const xenos::xe_gpu_texture_fetch_t fetch = sd.GetTextureFetch(tb.fetch_constant);
+      used_texture_mask |= uint32_t(1) << tb.fetch_constant;
+      sys_in.texture_swizzled_signs[tb.fetch_constant] = texture_util::SwizzleSigns(fetch);
+      VkImageView view = VK_NULL_HANDLE;
+      TextureHandle h = texture_manager_->ResolveFetchConstant(fetch, cmd, open_submission_);
+      if (h.is_valid) {
+        bool dim_ok = false;
+        switch (tb.dimension) {
+          case xenos::FetchOpDimension::k1D:
+          case xenos::FetchOpDimension::k2D:
+            dim_ok = h.dimension == xenos::DataDimension::k1D ||
+                     h.dimension == xenos::DataDimension::k2DOrStacked;
+            break;
+          case xenos::FetchOpDimension::k3DOrStacked:
+            dim_ok = h.dimension == xenos::DataDimension::k3D;
+            break;
+          case xenos::FetchOpDimension::kCube:
+            dim_ok = h.dimension == xenos::DataDimension::kCube;
+            break;
+        }
+        if (dim_ok) {
+          view = tb.is_signed ? (h.view_signed ? h.view_signed : h.view_unsigned)
+                              : (h.view_unsigned ? h.view_unsigned : h.view_signed);
+          sys_in.texture_host_swizzles[tb.fetch_constant] = uint16_t(h.host_swizzle);
+          sys_in.texture_swizzled_signs[tb.fetch_constant] = h.swizzled_signs;
+        }
+      }
+      if (view == VK_NULL_HANDLE) {
+        switch (tb.dimension) {
+          case xenos::FetchOpDimension::k3DOrStacked:
+            view = null_3d_.view;
+            break;
+          case xenos::FetchOpDimension::kCube:
+            view = null_cube_.view;
+            break;
+          default:
+            view = null_2d_array_.view;
+            break;
+        }
+      }
+      stage_bindings[s].images.push_back(
+          {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+    }
+    for (const auto& sb : shader->GetSamplerBindingsAfterTranslation()) {
+      const xenos::xe_gpu_texture_fetch_t fetch = sd.GetTextureFetch(sb.fetch_constant);
+      const VkSampler sampler = pipeline_cache_->GetSampler(BuildSamplerKey(fetch, sb, props));
+      if (sampler == VK_NULL_HANDLE) {
+        return DrawResult::kFailed;
+      }
+      stage_bindings[s].samplers.push_back({sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
+    }
+  }
+  sys_in.used_texture_mask = used_texture_mask;
+
+  const PipelineLayoutEntry* layout = pipeline_cache_->GetPipelineLayout(
+      uint32_t(stage_bindings[0].images.size()), uint32_t(stage_bindings[0].samplers.size()),
+      uint32_t(stage_bindings[1].images.size()), uint32_t(stage_bindings[1].samplers.size()));
+  if (!layout) {
+    return DrawResult::kFailed;
+  }
+
+  VkDescriptorSet texture_sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  for (uint32_t s = 0; s < 2; ++s) {
+    const StageBindings& b = stage_bindings[s];
+    if (b.images.empty() && b.samplers.empty()) {
+      continue;
+    }
+    VkDescriptorSetLayout set_layout = s ? layout->textures_pixel : layout->textures_vertex;
+    VkDescriptorSetAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    alloc_info.descriptorPool = slot.transient_pool;
+    alloc_info.descriptorSetCount = 1;
+    alloc_info.pSetLayouts = &set_layout;
+    const VkResult res = dfn.vkAllocateDescriptorSets(device, &alloc_info, &texture_sets[s]);
+    if (res != VK_SUCCESS) {
+      return DrawResult::kOutOfSpace;
+    }
+    VkWriteDescriptorSet writes[2] = {};
+    uint32_t write_count = 0;
+    if (!b.images.empty()) {
+      VkWriteDescriptorSet& w = writes[write_count++];
+      w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      w.dstSet = texture_sets[s];
+      w.dstBinding = 0;
+      w.descriptorCount = uint32_t(b.images.size());
+      w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      w.pImageInfo = b.images.data();
+    }
+    if (!b.samplers.empty()) {
+      VkWriteDescriptorSet& w = writes[write_count++];
+      w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      w.dstSet = texture_sets[s];
+      w.dstBinding = uint32_t(b.images.size());
+      w.descriptorCount = uint32_t(b.samplers.size());
+      w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+      w.pImageInfo = b.samplers.data();
+    }
+    dfn.vkUpdateDescriptorSets(device, write_count, writes, 0, nullptr);
+  }
+
+  // --- Vertex data --------------------------------------------------------------
+  const auto& vs_map = vs.shader->constant_register_map();
+  VkDeviceSize up_offset = UINT64_MAX;
+  uint32_t up_bytes = 0;
+  for (uint32_t i = 0; i < 3; ++i) {
+    uint32_t bits = vs_map.vertex_fetch_bitmap[i];
+    uint32_t j;
+    while (rex::bit_scan_forward(bits, &j)) {
+      bits &= ~(uint32_t(1) << j);
+      const uint32_t vfetch_index = i * 32u + j;
+      xenos::xe_gpu_vertex_fetch_t f = sd.GetVertexFetch(vfetch_index);
+      if (req.kind == DrawKind::kUP && vfetch_index == 95u) {
+        if (up_offset == UINT64_MAX) {
+          up_bytes = req.count * req.up_stride;
+          uint8_t* dst = buffer_manager_->Allocate(std::max(up_bytes, 4u), 256, up_offset);
+          if (!dst) {
+            return DrawResult::kOutOfSpace;
+          }
+          std::memcpy(dst, rex::memory::GuestPtr<const uint8_t*>(base, req.up_data), up_bytes);
+        }
+        f.type = xenos::FetchConstantType::kVertex;
+        f.address = uint32_t(up_offset >> 2);
+        f.endian = xenos::Endian::k8in32;
+        f.size = ((up_bytes + 3u) >> 2) & 0xFFFFFFu;
+      } else {
+        if (f.type != xenos::FetchConstantType::kVertex) {
+          if (warned_keys_.insert(0x300000000ull | f.dword_0).second) {
+            REXLOG_WARN("NativeRenderer: vertex fetch {} has type {} ({:08X} {:08X}), skipping",
+                        vfetch_index, uint32_t(f.type), f.dword_0, f.dword_1);
+          }
+          ++stats_.draws_failed;
+          return DrawResult::kSkipped;
+        }
+        const uint32_t phys = (f.address << 2) & 0x1FFFFFFFu;
+        uint32_t bytes = f.size << 2;
+        bytes = std::min<uint32_t>(bytes, 16u * 1024u * 1024u);
+        bytes = std::min<uint32_t>(bytes, 0x20000000u - phys);
+        VkDeviceSize off = 0;
+        if (bytes) {
+          const uint8_t* src = memory_->TranslatePhysical<const uint8_t*>(phys);
+          if (!buffer_manager_->UploadGuestPhysical(src, phys, bytes, off)) {
+            return DrawResult::kOutOfSpace;
+          }
+        }
+        f.address = uint32_t(off >> 2);
+      }
+      sd.SetVertexFetch(vfetch_index, f);
+    }
+  }
+
+  // --- Indices -----------------------------------------------------------------
+  IndexConversionResult conv;
+  bool host_indexed = false;
+  VkDeviceSize index_offset = 0;
+  if (req.kind == DrawKind::kIndexed) {
+    const auto mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+    const xenos::Endian endian = xenos::Endian((ib_common >> 29) & 3u);
+    const uint32_t phys =
+        GuestToPhysical(ib_addr) + req.start * (index_32bit ? 4u : 2u);
+    const uint32_t capacity = GetConvertedIndexCapacity(req.prim, req.count);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(
+        buffer_manager_->Allocate(std::max(capacity, 1u) * 4u, 4, index_offset));
+    if (!dst) {
+      return DrawResult::kOutOfSpace;
+    }
+    const uint8_t* src = memory_->TranslatePhysical<const uint8_t*>(phys);
+    conv = ConvertGuestIndices(src, index_32bit, endian, req.count, req.prim,
+                               mode_cntl.multi_prim_ib_ena != 0,
+                               regs[rex::graphics::XE_GPU_REG_VGT_MULTI_PRIM_IB_RESET_INDX], dst);
+    host_indexed = true;
+  } else if (PrimitiveNeedsHostIndices(req.prim)) {
+    const uint32_t capacity = GetConvertedIndexCapacity(req.prim, req.count);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(
+        buffer_manager_->Allocate(std::max(capacity, 1u) * 4u, 4, index_offset));
+    if (!dst) {
+      return DrawResult::kOutOfSpace;
+    }
+    conv = GenerateAutoIndices(req.count, req.prim, dst);
+    host_indexed = true;
+  } else {
+    conv.host_index_count = req.count;
+    conv.host_prim = req.prim;
+  }
+  if (!conv.host_index_count) {
+    return DrawResult::kSkipped;
+  }
+
+  // --- Constants ---------------------------------------------------------------
+  draw_util::ViewportInfo viewport_info;
+  draw_util::GetHostViewportInfo(regs, 1, 1, false, props.maxViewportDimensions[0],
+                                 props.maxViewportDimensions[1], true, normalized_depth, false,
+                                 false, ps.shader && ps.shader->writes_depth(), viewport_info);
+  sys_in.primitive_polygonal = primitive_polygonal;
+  sys_in.primitive_line = draw_util::IsPrimitiveLine(regs);
+  sys_in.vertex_base_index = vertex_base_index;
+  sys_in.viewport = viewport_info;
+  sys_in.normalized_depth_control = normalized_depth;
+  SpirvShaderTranslator::SystemConstants system_constants;
+  sd.BuildSystemConstants(sys_in, system_constants);
+
+  std::array<float, 256 * 4> float_vs{};
+  std::array<float, 256 * 4> float_ps{};
+  uint32_t float_vs_count = 0, float_ps_count = 0;
+  {
+    std::lock_guard const_lock(const_mutex_);
+    auto pack = [](const rex::graphics::Shader* shader,
+                   const std::array<std::array<float, 4>, 256>& bank,
+                   const std::vector<LiteralConstantSpan>* literals, uint32_t literal_base,
+                   std::array<float, 256 * 4>& out) -> uint32_t {
+      if (!shader) {
+        return 0;
+      }
+      const auto& map = shader->constant_register_map();
+      uint32_t count = 0;
+      auto emit = [&](uint32_t reg_index) {
+        const float* src = bank[reg_index].data();
+        if (literals) {
+          for (const LiteralConstantSpan& span : *literals) {
+            const uint32_t start = span.start_vec4_reg >= literal_base
+                                       ? span.start_vec4_reg - literal_base
+                                       : UINT32_MAX;
+            const uint32_t span_count = uint32_t(span.values.size() / 4u);
+            if (start != UINT32_MAX && reg_index >= start && reg_index < start + span_count) {
+              src = &span.values[(reg_index - start) * 4u];
+              break;
+            }
+          }
+        }
+        std::memcpy(&out[count * 4u], src, 4 * sizeof(float));
+        ++count;
+      };
+      if (map.float_dynamic_addressing) {
+        for (uint32_t r = 0; r < 256; ++r) {
+          emit(r);
+        }
+      } else {
+        for (uint32_t i = 0; i < 4; ++i) {
+          uint64_t bits = map.float_bitmap[i];
+          uint32_t index;
+          while (rex::bit_scan_forward(bits, &index)) {
+            bits &= ~(uint64_t(1) << index);
+            emit(i * 64u + index);
+          }
+        }
+      }
+      return count;
+    };
+    float_vs_count = pack(vs.shader, vs_float_consts_, vs.literal_constants, 0, float_vs);
+    float_ps_count = pack(ps.shader, ps_float_consts_, ps.literal_constants, 256, float_ps);
+  }
+
+  uint32_t dynamic_offsets[SpirvShaderTranslator::kConstantBufferCount] = {};
+  if (!UploadConstantLocked(constant_caches_[SpirvShaderTranslator::kConstantBufferSystem],
+                            &system_constants, sizeof(system_constants),
+                            dynamic_offsets[SpirvShaderTranslator::kConstantBufferSystem]) ||
+      !UploadConstantLocked(constant_caches_[SpirvShaderTranslator::kConstantBufferFloatVertex],
+                            float_vs.data(), std::max(float_vs_count, 1u) * 16u,
+                            dynamic_offsets[SpirvShaderTranslator::kConstantBufferFloatVertex]) ||
+      !UploadConstantLocked(constant_caches_[SpirvShaderTranslator::kConstantBufferFloatPixel],
+                            float_ps.data(), std::max(float_ps_count, 1u) * 16u,
+                            dynamic_offsets[SpirvShaderTranslator::kConstantBufferFloatPixel]) ||
+      !UploadConstantLocked(constant_caches_[SpirvShaderTranslator::kConstantBufferBoolLoop],
+                            sd.bool_loop_constants().data(), sizeof(uint32_t) * 40,
+                            dynamic_offsets[SpirvShaderTranslator::kConstantBufferBoolLoop]) ||
+      !UploadConstantLocked(constant_caches_[SpirvShaderTranslator::kConstantBufferFetch],
+                            sd.fetch_constants().data(), sizeof(uint32_t) * 192,
+                            dynamic_offsets[SpirvShaderTranslator::kConstantBufferFetch])) {
+    return DrawResult::kOutOfSpace;
+  }
+
+  // --- Pipeline ------------------------------------------------------------------
+  PipelineKey key;
+  std::memset(&key, 0, sizeof(key));
+  key.vertex_module = uint64_t(pipeline_cache_->GetShaderModule(vs.spirv_words));
+  key.fragment_module = uint64_t(pipeline_cache_->GetShaderModule(ps.spirv_words));
+  if (!key.vertex_module || !key.fragment_module) {
+    return DrawResult::kFailed;
+  }
+  key.layout = uint64_t(layout->layout);
+  key.topology = uint32_t(HostTopology(conv.host_prim));
+  key.primitive_restart = conv.restart ? 1u : 0u;
+  key.polygon_mode = VK_POLYGON_MODE_FILL;
+  const auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  if (primitive_polygonal) {
+    key.cull_mode = (pa_su_sc_mode_cntl.cull_front ? VK_CULL_MODE_FRONT_BIT : 0u) |
+                    (pa_su_sc_mode_cntl.cull_back ? VK_CULL_MODE_BACK_BIT : 0u);
+    key.front_face_cw = pa_su_sc_mode_cntl.face != 0 ? 1u : 0u;
+    if (props.fillModeNonSolid &&
+        pa_su_sc_mode_cntl.poly_mode == xenos::PolygonModeEnable::kDualMode) {
+      xenos::PolygonType polygon_type = xenos::PolygonType::kTriangles;
+      if (!pa_su_sc_mode_cntl.cull_front) {
+        polygon_type = std::min(polygon_type, pa_su_sc_mode_cntl.polymode_front_ptype);
+      }
+      if (!pa_su_sc_mode_cntl.cull_back) {
+        polygon_type = std::min(polygon_type, pa_su_sc_mode_cntl.polymode_back_ptype);
+      }
+      if (polygon_type != xenos::PolygonType::kTriangles) {
+        key.polygon_mode = VK_POLYGON_MODE_LINE;
+      }
+    }
+  }
+  key.depth_clamp = (props.depthClamp && regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable) ? 1u : 0u;
+  if (depth_rt) {
+    key.depth_test = 1;
+    if (normalized_depth.z_enable) {
+      key.depth_write = normalized_depth.z_write_enable;
+      key.depth_compare = uint32_t(normalized_depth.zfunc);
+    } else {
+      key.depth_compare = uint32_t(VK_COMPARE_OP_ALWAYS);
+    }
+    if (normalized_depth.stencil_enable) {
+      key.stencil_test = 1;
+      key.stencil_front[0] = uint32_t(normalized_depth.stencilfail);
+      key.stencil_front[1] = uint32_t(normalized_depth.stencilzpass);
+      key.stencil_front[2] = uint32_t(normalized_depth.stencilzfail);
+      key.stencil_front[3] = uint32_t(normalized_depth.stencilfunc);
+      if (primitive_polygonal && normalized_depth.backface_enable) {
+        key.stencil_back[0] = uint32_t(normalized_depth.stencilfail_bf);
+        key.stencil_back[1] = uint32_t(normalized_depth.stencilzpass_bf);
+        key.stencil_back[2] = uint32_t(normalized_depth.stencilzfail_bf);
+        key.stencil_back[3] = uint32_t(normalized_depth.stencilfunc_bf);
+      } else {
+        std::memcpy(key.stencil_back, key.stencil_front, sizeof(key.stencil_back));
+      }
+    }
+    key.depth_format = uint32_t(depth_rt->format);
+  }
+  if (color_rt) {
+    key.color_format = uint32_t(color_rt->format);
+    key.color_write_mask = color_mask & 0xFu;
+    if (key.color_write_mask) {
+      const auto blend = regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[0]);
+      key.blend[0] = uint32_t(ToVkBlendFactor(blend.color_srcblend));
+      key.blend[1] = uint32_t(ToVkBlendFactor(blend.color_destblend));
+      key.blend[2] = uint32_t(ToVkBlendOp(blend.color_comb_fcn));
+      key.blend[3] = uint32_t(ToVkBlendFactor(blend.alpha_srcblend));
+      key.blend[4] = uint32_t(ToVkBlendFactor(blend.alpha_destblend));
+      key.blend[5] = uint32_t(ToVkBlendOp(blend.alpha_comb_fcn));
+      key.blend_enable =
+          !(key.blend[0] == VK_BLEND_FACTOR_ONE && key.blend[1] == VK_BLEND_FACTOR_ZERO &&
+            key.blend[2] == VK_BLEND_OP_ADD && key.blend[3] == VK_BLEND_FACTOR_ONE &&
+            key.blend[4] == VK_BLEND_FACTOR_ZERO && key.blend[5] == VK_BLEND_OP_ADD);
+    }
+  }
+  key.samples = uint32_t(color_rt ? color_rt->samples : depth_rt->samples);
+  const VkPipeline pipeline = pipeline_cache_->GetPipeline(key);
+  if (pipeline == VK_NULL_HANDLE) {
+    return DrawResult::kFailed;
+  }
+
+  // --- Record ------------------------------------------------------------------
+  if (!BeginRenderingLocked(color_rt, depth_rt)) {
+    return DrawResult::kFailed;
+  }
+  dfn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+  const VkDescriptorSet sets01[2] = {slot.shared_memory_set, slot.constants_set};
+  dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout->layout, 0, 2, sets01,
+                              SpirvShaderTranslator::kConstantBufferCount, dynamic_offsets);
+  for (uint32_t s = 0; s < 2; ++s) {
+    if (texture_sets[s] != VK_NULL_HANDLE) {
+      dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout->layout,
+                                  SpirvShaderTranslator::kDescriptorSetTexturesVertex + s, 1,
+                                  &texture_sets[s], 0, nullptr);
+    }
+  }
+
+  VkViewport viewport;
+  if (viewport_info.xy_extent[0] && viewport_info.xy_extent[1]) {
+    viewport.x = float(viewport_info.xy_offset[0]);
+    viewport.y = float(viewport_info.xy_offset[1]);
+    viewport.width = float(viewport_info.xy_extent[0]);
+    viewport.height = float(viewport_info.xy_extent[1]);
+  } else {
+    viewport.x = -1.0f;
+    viewport.y = -1.0f;
+    viewport.width = 1.0f;
+    viewport.height = 1.0f;
+  }
+  viewport.minDepth = viewport_info.z_min;
+  viewport.maxDepth = viewport_info.z_max;
+  dfn.vkCmdSetViewport(cmd, 0, 1, &viewport);
+
+  draw_util::Scissor scissor;
+  draw_util::GetScissor(regs, scissor);
+  VkRect2D scissor_rect;
+  scissor_rect.offset.x = int32_t(std::min(scissor.offset[0], render_area_.extent.width));
+  scissor_rect.offset.y = int32_t(std::min(scissor.offset[1], render_area_.extent.height));
+  scissor_rect.extent.width =
+      std::min(scissor.extent[0], render_area_.extent.width - uint32_t(scissor_rect.offset.x));
+  scissor_rect.extent.height =
+      std::min(scissor.extent[1], render_area_.extent.height - uint32_t(scissor_rect.offset.y));
+  dfn.vkCmdSetScissor(cmd, 0, 1, &scissor_rect);
+
+  float depth_bias_constant = 0.0f, depth_bias_slope = 0.0f;
+  if (depth_rt) {
+    draw_util::GetPreferredFacePolygonOffset(regs, primitive_polygonal, depth_bias_slope,
+                                             depth_bias_constant);
+    depth_bias_constant *= regs.Get<reg::RB_DEPTH_INFO>().depth_format ==
+                                   xenos::DepthRenderTargetFormat::kD24S8
+                               ? draw_util::kD3D10PolygonOffsetFactorUnorm24
+                               : draw_util::kD3D10PolygonOffsetFactorFloat24;
+    depth_bias_slope *= xenos::kPolygonOffsetScaleSubpixelUnit;
+  }
+  dfn.vkCmdSetDepthBias(cmd, depth_bias_constant, 0.0f, depth_bias_slope);
+  const float blend_constants[4] = {
+      regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_RED), regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_GREEN),
+      regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_BLUE), regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_ALPHA)};
+  dfn.vkCmdSetBlendConstants(cmd, blend_constants);
+  const auto stencil_front = regs.Get<reg::RB_STENCILREFMASK>();
+  const auto stencil_back =
+      (primitive_polygonal && normalized_depth.backface_enable)
+          ? regs.Get<reg::RB_STENCILREFMASK>(rex::graphics::XE_GPU_REG_RB_STENCILREFMASK_BF)
+          : stencil_front;
+  dfn.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil_front.stencilref);
+  dfn.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, stencil_back.stencilref);
+  dfn.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil_front.stencilmask);
+  dfn.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, stencil_back.stencilmask);
+  dfn.vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil_front.stencilwritemask);
+  dfn.vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, stencil_back.stencilwritemask);
+
+  if (host_indexed) {
+    dfn.vkCmdBindIndexBuffer(cmd, buffer_manager_->current_buffer(), index_offset,
+                             VK_INDEX_TYPE_UINT32);
+    dfn.vkCmdDrawIndexed(cmd, conv.host_index_count, 1, 0, 0, 0);
+  } else {
+    dfn.vkCmdDraw(cmd, conv.host_index_count, 1, 0, 0);
+  }
+
+  if (log_draw) {
+    REXLOG_INFO(
+        "draw f{} kind={} prim={} count={} host={} vs=0x{:016X} ps=0x{:016X} rt={}x{} fmt={} "
+        "ds={} tex(vs={},ps={}) vp=({},{} {}x{}) sc=({},{} {}x{}) mask=0x{:X} blend={} "
+        "depth={}/{} vfetch_up={}",
+        frame_index_, int(req.kind), uint32_t(req.prim), req.count, conv.host_index_count,
+        vs.ucode_hash, ps.ucode_hash, color_rt ? color_rt->width : 0,
+        color_rt ? color_rt->height : 0, color_rt ? color_rt->key.format : 99,
+        depth_rt ? 1 : 0, stage_bindings[0].images.size(), stage_bindings[1].images.size(),
+        viewport_info.xy_offset[0], viewport_info.xy_offset[1], viewport_info.xy_extent[0],
+        viewport_info.xy_extent[1], scissor_rect.offset.x, scissor_rect.offset.y,
+        scissor_rect.extent.width, scissor_rect.extent.height, key.color_write_mask,
+        key.blend_enable, key.depth_test, key.depth_write, up_bytes);
+  }
+  return DrawResult::kDone;
+}
+
+// ---------------------------------------------------------------------------
+// ClearF / Resolve
+// ---------------------------------------------------------------------------
+
+void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_t rect_addr,
+                            uint32_t color_addr, float z, uint32_t stencil) {
+  std::lock_guard lock(gpu_mutex_);
+  ++stats_.clears;
+  if (!initialized_ || !draws_supported_ || !REXCVAR_GET(ssx_native_draws) || !base) {
+    return;
+  }
+  dev = ResolveDeviceAddr(base, dev);
+  if (!IsPlausibleGuestAddr(dev)) {
+    return;
+  }
+  state_decoder_->Load(base, dev);
+  if (!BeginCommandsLocked()) {
+    return;
+  }
+  RenderTarget* color_rt = nullptr;
+  RenderTarget* depth_rt = nullptr;
+  if (!GetBoundRenderTargetsLocked(base, dev, color_rt, depth_rt)) {
+    return;
+  }
+  const bool clear_color = (flags & 0xFu) && color_rt;
+  const bool clear_depth = (flags & 0x10u) && depth_rt;
+  const bool clear_stencil = (flags & 0x20u) && depth_rt;
+  if (!clear_color && !clear_depth && !clear_stencil) {
+    return;
+  }
+
+  // Rectangle: explicit or the whole surface, clipped to the viewport and the
+  // scissor (matches sub_82334860 / sub_82334120).
+  RenderTarget* size_rt = color_rt ? color_rt : depth_rt;
+  int32_t x1 = 0, y1 = 0, x2 = int32_t(size_rt->width), y2 = int32_t(size_rt->height);
+  if (IsPlausibleGuestAddr(rect_addr)) {
+    x1 = int32_t(LoadGuestU32(base, rect_addr + 0));
+    y1 = int32_t(LoadGuestU32(base, rect_addr + 4));
+    x2 = int32_t(LoadGuestU32(base, rect_addr + 8));
+    y2 = int32_t(LoadGuestU32(base, rect_addr + 12));
+  }
+  const int32_t vx = int32_t(LoadGuestF32(base, dev + dev_offsets::kViewport + 0));
+  const int32_t vy = int32_t(LoadGuestF32(base, dev + dev_offsets::kViewport + 4));
+  const int32_t vw = int32_t(LoadGuestF32(base, dev + dev_offsets::kViewport + 8));
+  const int32_t vh = int32_t(LoadGuestF32(base, dev + dev_offsets::kViewport + 12));
+  x1 = std::max(x1, vx);
+  y1 = std::max(y1, vy);
+  x2 = std::min(x2, vx + vw);
+  y2 = std::min(y2, vy + vh);
+  if (LoadGuestU32(base, dev + dev_offsets::kScissorEnable) != 0) {
+    x1 = std::max(x1, int32_t(LoadGuestU32(base, dev + dev_offsets::kScissorRect + 0)));
+    y1 = std::max(y1, int32_t(LoadGuestU32(base, dev + dev_offsets::kScissorRect + 4)));
+    x2 = std::min(x2, int32_t(LoadGuestU32(base, dev + dev_offsets::kScissorRect + 8)));
+    y2 = std::min(y2, int32_t(LoadGuestU32(base, dev + dev_offsets::kScissorRect + 12)));
+  }
+  if (!BeginRenderingLocked(color_rt, depth_rt)) {
+    return;
+  }
+  x1 = std::max(x1, 0);
+  y1 = std::max(y1, 0);
+  x2 = std::min(x2, int32_t(render_area_.extent.width));
+  y2 = std::min(y2, int32_t(render_area_.extent.height));
+  if (x2 <= x1 || y2 <= y1) {
+    return;
+  }
+
+  VkClearAttachment attachments[2] = {};
+  uint32_t attachment_count = 0;
+  if (clear_color) {
+    VkClearAttachment& a = attachments[attachment_count++];
+    a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    a.colorAttachment = 0;
+    if (IsPlausibleGuestAddr(color_addr)) {
+      for (uint32_t c = 0; c < 4; ++c) {
+        a.clearValue.color.float32[c] = LoadGuestF32(base, color_addr + c * 4u);
+      }
+    }
+  }
+  if (clear_depth || clear_stencil) {
+    VkClearAttachment& a = attachments[attachment_count++];
+    a.aspectMask = (clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) |
+                   (clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+    a.clearValue.depthStencil.depth = std::clamp(z, 0.0f, 1.0f);
+    a.clearValue.depthStencil.stencil = stencil & 0xFFu;
+  }
+  VkClearRect clear_rect{};
+  clear_rect.rect.offset = {x1, y1};
+  clear_rect.rect.extent = {uint32_t(x2 - x1), uint32_t(y2 - y1)};
+  clear_rect.baseArrayLayer = 0;
+  clear_rect.layerCount = 1;
+  vulkan_device_->functions().vkCmdClearAttachments(slots_[current_slot_].cmd, attachment_count,
+                                                    attachments, 1, &clear_rect);
+  if (ShouldLogDrawsLocked()) {
+    REXLOG_INFO("clear f{} flags=0x{:X} rect=({},{})-({},{}) color=({:.3f},{:.3f},{:.3f},{:.3f}) z={}",
+                frame_index_, flags, x1, y1, x2, y2,
+                clear_color ? attachments[0].clearValue.color.float32[0] : 0.0f,
+                clear_color ? attachments[0].clearValue.color.float32[1] : 0.0f,
+                clear_color ? attachments[0].clearValue.color.float32[2] : 0.0f,
+                clear_color ? attachments[0].clearValue.color.float32[3] : 0.0f, z);
+  }
+}
+
+void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32_t src_rect_addr,
+                             uint32_t dest_texture, uint32_t dest_point_addr, uint32_t level,
+                             uint32_t slice, uint32_t clear_color_addr, float clear_z,
+                             uint32_t clear_stencil) {
+  std::lock_guard lock(gpu_mutex_);
+  ++stats_.resolves;
+  if (!initialized_ || !draws_supported_ || !REXCVAR_GET(ssx_native_draws) || !base) {
+    return;
+  }
+  const bool has_dest = IsPlausibleGuestAddr(dest_texture);
+  const bool clear_color = (flags & 0x100u) != 0;
+  const bool clear_ds = (flags & 0x200u) != 0;
+  if (!has_dest && !clear_color && !clear_ds) {
+    return;
+  }
+  dev = ResolveDeviceAddr(base, dev);
+  if (!IsPlausibleGuestAddr(dev)) {
+    return;
+  }
+  state_decoder_->Load(base, dev);
+  if (!BeginCommandsLocked()) {
+    return;
+  }
+  RenderTarget* color_rt = nullptr;
+  RenderTarget* depth_rt = nullptr;
+  GetBoundRenderTargetsLocked(base, dev, color_rt, depth_rt);
+  const bool is_depth = (flags & 0x4u) != 0;
+  if (!is_depth && (flags & 0x3u) != 0 &&
+      warned_keys_.insert(0x410000000ull | (flags & 0x3u)).second) {
+    REXLOG_WARN("NativeRenderer: Resolve requested color RT {} (M1 supports RT0 only)",
+                flags & 0x3u);
+  }
+  RenderTarget* src = is_depth ? depth_rt : color_rt;
+  RenderTarget* size_rt = src ? src : (color_rt ? color_rt : depth_rt);
+  if (!size_rt) {
+    if (has_dest) {
+      ++stats_.resolves_failed;
+    }
+    return;
+  }
+
+  int32_t raw_x1 = 0, raw_y1 = 0;
+  int32_t raw_x2 = int32_t(size_rt->width), raw_y2 = int32_t(size_rt->height);
+  if (IsPlausibleGuestAddr(src_rect_addr)) {
+    raw_x1 = int32_t(LoadGuestU32(base, src_rect_addr + 0));
+    raw_y1 = int32_t(LoadGuestU32(base, src_rect_addr + 4));
+    raw_x2 = int32_t(LoadGuestU32(base, src_rect_addr + 8));
+    raw_y2 = int32_t(LoadGuestU32(base, src_rect_addr + 12));
+  }
+
+  if (has_dest) {
+    if (!src) {
+      ++stats_.resolves_failed;
+    } else {
+      const int32_t x1 = std::clamp(raw_x1, 0, int32_t(src->width));
+      const int32_t y1 = std::clamp(raw_y1, 0, int32_t(src->height));
+      const int32_t x2 = std::clamp(raw_x2, x1, int32_t(src->width));
+      const int32_t y2 = std::clamp(raw_y2, y1, int32_t(src->height));
+      int32_t dx = 0, dy = 0;
+      if (IsPlausibleGuestAddr(dest_point_addr)) {
+        dx = int32_t(LoadGuestU32(base, dest_point_addr + 0));
+        dy = int32_t(LoadGuestU32(base, dest_point_addr + 4));
+      }
+      if (x2 > x1 && y2 > y1) {
+        const xenos::xe_gpu_texture_fetch_t fetch =
+            TextureManager::ReadFetchConstantFromD3DTexture(base, dest_texture);
+        EndRenderingLocked();
+        VkCommandBuffer cmd = slots_[current_slot_].cmd;
+        render_target_manager_->TransitionToTransferSrc(*src, cmd);
+        const bool ok = texture_manager_->RecordResolveCopy(
+            fetch, level, slice, src->image, src->format, src->aspect,
+            src->samples != VK_SAMPLE_COUNT_1_BIT, x1, y1, uint32_t(x2 - x1), uint32_t(y2 - y1),
+            dx, dy, cmd, open_submission_);
+        if (!ok) {
+          ++stats_.resolves_failed;
+        }
+        if (ShouldLogDrawsLocked() ||
+            (!ok && warned_keys_.insert(0x400000000ull | flags).second)) {
+          REXLOG_INFO(
+              "resolve f{} flags=0x{:X} src={} {}x{} rect=({},{})-({},{}) dest=0x{:08X} {}x{} "
+              "fmt={} level={} slice={} -> {}",
+              frame_index_, flags, is_depth ? "DS" : "RT", src->width, src->height, x1, y1, x2, y2,
+              dest_texture, fetch.size_2d.width + 1, fetch.size_2d.height + 1,
+              uint32_t(fetch.format), level, slice, ok ? "ok" : "FAILED");
+        }
+      }
+    }
+  }
+
+  // Handle D3DRESOLVE_CLEARCOLOR (0x100) and D3DRESOLVE_CLEARDEPTHSTENCIL (0x200) over the
+  // resolved region after the copy completes (confirmed from sub_823407C8).
+  const bool do_clear_color = clear_color && (color_rt != nullptr);
+  const bool do_clear_ds = clear_ds && (depth_rt != nullptr);
+  if (do_clear_color || do_clear_ds) {
+    if (BeginRenderingLocked(color_rt, depth_rt)) {
+      const int32_t cx1 = std::clamp(raw_x1, 0, int32_t(render_area_.extent.width));
+      const int32_t cy1 = std::clamp(raw_y1, 0, int32_t(render_area_.extent.height));
+      const int32_t cx2 = std::clamp(raw_x2, cx1, int32_t(render_area_.extent.width));
+      const int32_t cy2 = std::clamp(raw_y2, cy1, int32_t(render_area_.extent.height));
+      if (cx2 > cx1 && cy2 > cy1) {
+        VkClearAttachment attachments[2] = {};
+        uint32_t attachment_count = 0;
+        if (do_clear_color) {
+          VkClearAttachment& a = attachments[attachment_count++];
+          a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+          a.colorAttachment = 0;
+          if (IsPlausibleGuestAddr(clear_color_addr)) {
+            for (uint32_t c = 0; c < 4; ++c) {
+              a.clearValue.color.float32[c] = LoadGuestF32(base, clear_color_addr + c * 4u);
+            }
+          }
+        }
+        if (do_clear_ds) {
+          VkClearAttachment& a = attachments[attachment_count++];
+          a.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+          a.clearValue.depthStencil.depth = std::clamp(clear_z, 0.0f, 1.0f);
+          a.clearValue.depthStencil.stencil = clear_stencil & 0xFFu;
+        }
+        VkClearRect clear_rect{};
+        clear_rect.rect.offset = {cx1, cy1};
+        clear_rect.rect.extent = {uint32_t(cx2 - cx1), uint32_t(cy2 - cy1)};
+        clear_rect.baseArrayLayer = 0;
+        clear_rect.layerCount = 1;
+        vulkan_device_->functions().vkCmdClearAttachments(
+            slots_[current_slot_].cmd, attachment_count, attachments, 1, &clear_rect);
+      }
+    }
+  }
+}
+
+}  // namespace ssx::native

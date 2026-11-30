@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -144,6 +145,27 @@ class TextureManager {
   void InvalidatePhysicalRange(uint32_t phys_start, uint32_t length);
   void MarkGpuResident(uint32_t phys_base, bool is_gpu_resident);
 
+  // Called right before upload commands are recorded into an external command
+  // buffer (lets the native renderer end dynamic rendering lazily).
+  void SetPreRecordHook(std::function<void()> hook) { pre_record_hook_ = std::move(hook); }
+
+  // True if the texture described by `fetch` is backed by a GPU-written
+  // (resolved) image.
+  bool IsGpuResident(const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch) const;
+
+  // Copies (or MSAA-resolves) a region of a host render target into mip `level`
+  // / slice `slice` of the texture described by `fetch`, making it GPU-resident
+  // so later draws (and Swap) sample the copy. `src_image` must be in
+  // TRANSFER_SRC_OPTIMAL. Returns false if the formats are incompatible.
+  bool RecordResolveCopy(const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
+                         uint32_t level, uint32_t slice, VkImage src_image, VkFormat src_format,
+                         VkImageAspectFlags src_aspect, bool src_multisampled, int32_t src_x,
+                         int32_t src_y, uint32_t width, uint32_t height, int32_t dst_x,
+                         int32_t dst_y, VkCommandBuffer cmd, uint64_t submission);
+
+  uint64_t resolve_copies() const { return resolve_copies_; }
+  uint64_t resolve_failures() const { return resolve_failures_; }
+
   void LogSummary() const;
 
  private:
@@ -178,6 +200,7 @@ class TextureManager {
     bool uploaded = false;
     bool invalidated = true;
     bool gpu_resident = false;
+    bool resolved_rb_swapped = false;
     uint64_t last_dump_attempt_hash = 0;
     bool dump_attempted = false;
   };
@@ -262,6 +285,11 @@ class TextureManager {
 
   std::unordered_map<TextureKey, TextureEntry, TextureKey::Hasher> textures_;
   uint64_t current_frame_ = 1;
+
+  std::function<void()> pre_record_hook_;
+  uint64_t resolve_copies_ = 0;
+  uint64_t resolve_failures_ = 0;
+  std::unordered_set<uint64_t> warned_resolve_formats_;
 
   bool dump_enabled_ = false;
   bool dump_dir_created_ = false;

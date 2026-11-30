@@ -1,0 +1,309 @@
+// ssx - Native Vulkan buffer manager (Milestone M1 part C).
+
+#include "native_renderer/buffer_manager.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include <rex/logging.h>
+#include <rex/math.h>
+#include <rex/ui/vulkan/util.h>
+
+namespace ssx::native {
+
+namespace xenos = rex::graphics::xenos;
+
+BufferManager::~BufferManager() { Shutdown(); }
+
+bool BufferManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device,
+                               uint32_t slot_count, VkDeviceSize slot_size) {
+  Shutdown();
+  vulkan_device_ = vulkan_device;
+  slot_size_ = slot_size;
+  slots_.resize(slot_count);
+  const auto& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  coherent_ = true;
+  for (Slot& slot : slots_) {
+    if (!rex::ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            vulkan_device_, slot_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+            rex::ui::vulkan::util::MemoryPurpose::kUpload, slot.buffer, slot.memory,
+            &slot.memory_type, &slot.memory_size)) {
+      REXLOG_ERROR("BufferManager: failed to create {} MiB ring buffer", slot_size >> 20);
+      Shutdown();
+      return false;
+    }
+    void* mapping = nullptr;
+    if (dfn.vkMapMemory(device, slot.memory, 0, VK_WHOLE_SIZE, 0, &mapping) != VK_SUCCESS) {
+      REXLOG_ERROR("BufferManager: vkMapMemory failed");
+      Shutdown();
+      return false;
+    }
+    slot.mapping = static_cast<uint8_t*>(mapping);
+    if (!(vulkan_device_->memory_types().host_coherent & (uint32_t(1) << slot.memory_type))) {
+      coherent_ = false;
+    }
+  }
+  current_slot_ = 0;
+  current_offset_ = 0;
+  REXLOG_INFO("BufferManager: {} ring slots x {} MiB (coherent={})", slot_count, slot_size >> 20,
+              coherent_);
+  return true;
+}
+
+void BufferManager::Shutdown() {
+  if (vulkan_device_) {
+    const auto& dfn = vulkan_device_->functions();
+    const VkDevice device = vulkan_device_->device();
+    for (Slot& slot : slots_) {
+      if (slot.mapping) {
+        dfn.vkUnmapMemory(device, slot.memory);
+        slot.mapping = nullptr;
+      }
+      rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, slot.buffer);
+      rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, slot.memory);
+    }
+  }
+  slots_.clear();
+  dedup_.clear();
+}
+
+void BufferManager::BeginSlot(uint32_t slot) {
+  current_slot_ = slot;
+  current_offset_ = 0;
+  dedup_.clear();
+  dedup_generation_ = write_generation_.load(std::memory_order_relaxed);
+}
+
+void BufferManager::FlushSlot() {
+  if (coherent_ || slots_.empty() || current_offset_ == 0) {
+    return;
+  }
+  const Slot& slot = slots_[current_slot_];
+  rex::ui::vulkan::util::FlushMappedMemoryRange(vulkan_device_, slot.memory, slot.memory_type, 0,
+                                                slot.memory_size, current_offset_);
+}
+
+uint8_t* BufferManager::Allocate(VkDeviceSize size, VkDeviceSize alignment,
+                                 VkDeviceSize& offset_out) {
+  if (slots_.empty()) {
+    return nullptr;
+  }
+  alignment = std::max<VkDeviceSize>(alignment, 4);
+  const VkDeviceSize offset = (current_offset_ + alignment - 1) / alignment * alignment;
+  if (offset + size + kTailReserve > slot_size_) {
+    return nullptr;
+  }
+  current_offset_ = offset + size;
+  high_watermark_ = std::max(high_watermark_, current_offset_);
+  offset_out = offset;
+  return slots_[current_slot_].mapping + offset;
+}
+
+bool BufferManager::UploadGuestPhysical(const uint8_t* host_src, uint32_t guest_phys,
+                                        uint32_t size_bytes, VkDeviceSize& offset_out) {
+  if (dedup_generation_ != write_generation_.load(std::memory_order_relaxed)) {
+    dedup_.clear();
+    dedup_generation_ = write_generation_.load(std::memory_order_relaxed);
+  }
+  // Small buffers are typically dynamic (Scaleform / particle rings written
+  // without locks), so only large ranges are de-duplicated.
+  constexpr uint32_t kDedupMinBytes = 64u * 1024u;
+  const uint64_t key = (uint64_t(guest_phys) << 32) | size_bytes;
+  if (size_bytes >= kDedupMinBytes) {
+    if (auto it = dedup_.find(key); it != dedup_.end()) {
+      offset_out = it->second;
+      ++dedup_hits_total_;
+      return true;
+    }
+  }
+  uint8_t* dst = Allocate(size_bytes, 256, offset_out);
+  if (!dst) {
+    return false;
+  }
+  std::memcpy(dst, host_src, size_bytes);
+  bytes_uploaded_total_ += size_bytes;
+  if (size_bytes >= kDedupMinBytes) {
+    dedup_.emplace(key, offset_out);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Index conversion
+// ---------------------------------------------------------------------------
+
+namespace {
+
+inline uint32_t SwapIndex(uint32_t v, bool is_32bit, xenos::Endian endian) {
+  if (!is_32bit) {
+    // 16-bit indices: any byte-swapping mode swaps the two bytes (8in32 on a
+    // 16-bit stream is treated as 8in16, matching the SDK command processor).
+    if (endian == xenos::Endian::k8in16 || endian == xenos::Endian::k8in32) {
+      v = ((v & 0xFFu) << 8) | ((v >> 8) & 0xFFu);
+    }
+    return v;
+  }
+  switch (endian) {
+    case xenos::Endian::k8in16:
+      return ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
+    case xenos::Endian::k8in32:
+      return (v << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | (v >> 24);
+    case xenos::Endian::k16in32:
+      return (v << 16) | (v >> 16);
+    default:
+      return v;
+  }
+}
+
+inline uint32_t ReadRawIndex(const uint8_t* src, bool is_32bit, uint32_t i) {
+  if (is_32bit) {
+    uint32_t v;
+    std::memcpy(&v, src + size_t(i) * 4u, 4);
+    return v;
+  }
+  uint16_t v;
+  std::memcpy(&v, src + size_t(i) * 2u, 2);
+  return v;
+}
+
+}  // namespace
+
+bool PrimitiveNeedsHostIndices(xenos::PrimitiveType prim) {
+  return prim == xenos::PrimitiveType::kQuadList || prim == xenos::PrimitiveType::kTriangleFan ||
+         prim == xenos::PrimitiveType::kLineLoop;
+}
+
+uint32_t GetConvertedIndexCapacity(xenos::PrimitiveType prim, uint32_t count) {
+  switch (prim) {
+    case xenos::PrimitiveType::kQuadList:
+      return (count / 4u) * 6u;
+    case xenos::PrimitiveType::kTriangleFan:
+      return count >= 3u ? (count - 2u) * 3u : 0u;
+    case xenos::PrimitiveType::kLineLoop:
+      return count + 1u;
+    default:
+      return count;
+  }
+}
+
+IndexConversionResult ConvertGuestIndices(const uint8_t* src, bool is_32bit, xenos::Endian endian,
+                                          uint32_t count, xenos::PrimitiveType prim,
+                                          bool restart_enabled, uint32_t restart_index,
+                                          uint32_t* dst) {
+  IndexConversionResult result;
+  const uint32_t restart_guest = is_32bit ? (restart_index & 0xFFFFFFu) : (restart_index & 0xFFFFu);
+  auto load = [&](uint32_t i) -> uint32_t {
+    uint32_t v = SwapIndex(ReadRawIndex(src, is_32bit, i), is_32bit, endian);
+    if (restart_enabled) {
+      const uint32_t cmp = is_32bit ? (v & 0xFFFFFFu) : v;
+      if (cmp == restart_guest) {
+        return UINT32_MAX;
+      }
+    }
+    return is_32bit ? (v & 0xFFFFFFu) : v;
+  };
+  switch (prim) {
+    case xenos::PrimitiveType::kQuadList: {
+      const uint32_t quads = count / 4u;
+      for (uint32_t q = 0; q < quads; ++q) {
+        const uint32_t i0 = load(q * 4u + 0u), i1 = load(q * 4u + 1u), i2 = load(q * 4u + 2u),
+                       i3 = load(q * 4u + 3u);
+        uint32_t* o = dst + q * 6u;
+        o[0] = i0; o[1] = i1; o[2] = i2;
+        o[3] = i0; o[4] = i2; o[5] = i3;
+      }
+      result.host_index_count = quads * 6u;
+      result.host_prim = xenos::PrimitiveType::kTriangleList;
+      break;
+    }
+    case xenos::PrimitiveType::kTriangleFan: {
+      if (count >= 3u) {
+        const uint32_t i0 = load(0);
+        for (uint32_t t = 0; t + 2u < count; ++t) {
+          dst[t * 3u + 0u] = i0;
+          dst[t * 3u + 1u] = load(t + 1u);
+          dst[t * 3u + 2u] = load(t + 2u);
+        }
+        result.host_index_count = (count - 2u) * 3u;
+      }
+      result.host_prim = xenos::PrimitiveType::kTriangleList;
+      break;
+    }
+    case xenos::PrimitiveType::kLineLoop: {
+      for (uint32_t i = 0; i < count; ++i) {
+        dst[i] = load(i);
+      }
+      if (count) {
+        dst[count] = dst[0];
+      }
+      result.host_index_count = count ? count + 1u : 0u;
+      result.host_prim = xenos::PrimitiveType::kLineStrip;
+      break;
+    }
+    default: {
+      for (uint32_t i = 0; i < count; ++i) {
+        dst[i] = load(i);
+      }
+      result.host_index_count = count;
+      result.host_prim = prim;
+      result.restart = restart_enabled && (prim == xenos::PrimitiveType::kTriangleStrip ||
+                                           prim == xenos::PrimitiveType::kLineStrip);
+      break;
+    }
+  }
+  return result;
+}
+
+IndexConversionResult GenerateAutoIndices(uint32_t count, xenos::PrimitiveType prim,
+                                          uint32_t* dst) {
+  IndexConversionResult result;
+  switch (prim) {
+    case xenos::PrimitiveType::kQuadList: {
+      const uint32_t quads = count / 4u;
+      for (uint32_t q = 0; q < quads; ++q) {
+        uint32_t* o = dst + q * 6u;
+        const uint32_t b = q * 4u;
+        o[0] = b; o[1] = b + 1u; o[2] = b + 2u;
+        o[3] = b; o[4] = b + 2u; o[5] = b + 3u;
+      }
+      result.host_index_count = quads * 6u;
+      result.host_prim = xenos::PrimitiveType::kTriangleList;
+      break;
+    }
+    case xenos::PrimitiveType::kTriangleFan: {
+      for (uint32_t t = 0; t + 2u < count; ++t) {
+        dst[t * 3u + 0u] = 0u;
+        dst[t * 3u + 1u] = t + 1u;
+        dst[t * 3u + 2u] = t + 2u;
+      }
+      result.host_index_count = count >= 3u ? (count - 2u) * 3u : 0u;
+      result.host_prim = xenos::PrimitiveType::kTriangleList;
+      break;
+    }
+    case xenos::PrimitiveType::kLineLoop: {
+      for (uint32_t i = 0; i < count; ++i) {
+        dst[i] = i;
+      }
+      if (count) {
+        dst[count] = 0;
+      }
+      result.host_index_count = count ? count + 1u : 0u;
+      result.host_prim = xenos::PrimitiveType::kLineStrip;
+      break;
+    }
+    default: {
+      for (uint32_t i = 0; i < count; ++i) {
+        dst[i] = i;
+      }
+      result.host_index_count = count;
+      result.host_prim = prim;
+      break;
+    }
+  }
+  return result;
+}
+
+}  // namespace ssx::native
