@@ -325,10 +325,9 @@ uint64_t HashGuestBytes(uint8_t* base, uint32_t guest_addr, uint32_t size) noexc
   X(82322B50, "RT/DS/Clear/Resolve", "GetScissorRect")                \
   X(82322B78, "RT/DS/Clear/Resolve", "SetViewport")                   \
   X(82322BF8, "RT/DS/Clear/Resolve", "GetViewport")                   \
-  /* Shaders & Input (CreateVS/PS & D3DXCompileShader are custom) */  \
+  /* Shaders & Input (CreateVS/PS, CreateVertexDecl, D3DXCompileShader are custom/shared) */ \
   X(8232DA98, "Shaders/Input", "SetVertexShader")                     \
   X(8232D6B8, "Shaders/Input", "SetPixelShader")                      \
-  X(8232DE30, "Shaders/Input", "CreateVertexDeclaration")             \
   X(8232DCF0, "Shaders/Input", "SetVertexDeclaration")                \
   X(82322C48, "Shaders/Input", "SetStreamSource")                     \
   X(82322D68, "Shaders/Input", "GetStreamSource")                     \
@@ -339,10 +338,9 @@ uint64_t HashGuestBytes(uint8_t* base, uint32_t guest_addr, uint32_t size) noexc
   X(8232D380, "Constants", "SetPixelShaderConstantB")                 \
   X(8232D3E0, "Constants", "SetVertexShaderConstantI")                \
   X(8232D438, "Constants", "SetPixelShaderConstantI")                 \
-  /* Textures / Resources (CreateTexture & CreateRT_DS are custom) */ \
+  /* Textures / Resources (CreateTexture, CreateRT_DS, Release are custom/shared) */ \
   X(823289B8, "Textures/Resources", "SetTexture")                     \
   X(82329450, "Textures/Resources", "D3DResource_AddRef")             \
-  X(823294C8, "Textures/Resources", "D3DResource_Release")            \
   X(82329718, "Textures/Resources", "VB_Lock_82329718")               \
   X(82329768, "Textures/Resources", "VB_Lock_82329768")               \
   X(823297B8, "Textures/Resources", "VB_Unlock")                      \
@@ -889,6 +887,38 @@ void DumpTraceReportLocked(TraceState& st, const char* reason) {
         std::fprintf(f, "      [%s hash=0x%016" PRIX64 " bytes=%u] %s\n",
                      fail.is_pixel ? "PS" : "VS", fail.ucode_hash, fail.ucode_bytes,
                      fail.reason.c_str());
+      }
+    }
+    const auto vs_patch = ssx::native::ShaderManager::Get().GetVsPatchTestSnapshot();
+    if (vs_patch.enabled || vs_patch.total_checks > 0) {
+      std::fprintf(
+          f,
+          "  Host VS vfetch patch parity test:\n"
+          "    checks=%" PRIu64 ", matches=%" PRIu64 ", mismatches=%" PRIu64
+          ", sq_prog_mismatches=%" PRIu64 "\n"
+          "    distinct_keys=%" PRIu64 " (matched=%" PRIu64 ", mismatched=%" PRIu64 ")\n"
+          "    F710=%" PRIu64 ", F5D0=%" PRIu64 ", F3C0=%" PRIu64 ", F280_strip=%" PRIu64
+          ", prebaked(0x40)=%" PRIu64 ", dual_slot(0x20)=%" PRIu64 ", slot1=%" PRIu64 "\n"
+          "    VS_literals=%" PRIu64 " (reg %u..%u), PS_literals=%" PRIu64 " (reg %u..%u)\n",
+          vs_patch.total_checks, vs_patch.total_matches, vs_patch.total_mismatches,
+          vs_patch.sq_prog_mismatches, vs_patch.distinct_keys, vs_patch.distinct_keys_matched,
+          vs_patch.distinct_keys_mismatched, vs_patch.f710_calls, vs_patch.f5d0_calls,
+          vs_patch.f3c0_calls, vs_patch.f280_interp_strip_calls, vs_patch.prebaked_calls,
+          vs_patch.dual_slot_calls, vs_patch.slot1_calls, vs_patch.vs_literal_spans,
+          vs_patch.vs_literal_spans ? vs_patch.vs_literal_min_reg : 0u,
+          vs_patch.vs_literal_max_reg, vs_patch.ps_literal_spans,
+          vs_patch.ps_literal_spans ? vs_patch.ps_literal_min_reg : 0u,
+          vs_patch.ps_literal_max_reg);
+      for (const auto& m : vs_patch.mismatches) {
+        std::fprintf(
+            f,
+            "      [%s] vs_id=%" PRIu64 " (0x%08X) slot=%u vdecl_id=%" PRIu64
+            " (0x%08X) strides=0x%016" PRIX64 "%016" PRIX64
+            " ps_sig=%u diff_dw=%u/%u guest=0x%08X host=0x%08X%s%s\n",
+            m.path, m.key.vs_host_id, m.vs_addr, m.key.vs_slot, m.key.vdecl_host_id, m.vdecl_addr,
+            m.key.masked_strides_hi, m.key.masked_strides_lo, m.key.ps_interp_sig_id,
+            m.first_diff_dword, m.ucode_dwords, m.guest_word, m.host_word,
+            m.note.empty() ? "" : " ", m.note.c_str());
       }
     }
   }

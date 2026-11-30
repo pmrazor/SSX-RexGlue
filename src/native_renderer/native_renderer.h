@@ -16,35 +16,15 @@
 #include <vector>
 
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
+#include <rex/system/xmemory.h>
 #include <rex/ui/vulkan/device.h>
 #include <rex/ui/vulkan/presenter.h>
-#include <rex/ui/vulkan/spirv_tools_context.h>
 #include <rex/ui/vulkan/submission_tracker.h>
 
+#include "native_renderer/shader_manager.h"
+#include "native_renderer/texture_manager.h"
+
 namespace ssx::native {
-
-struct ShaderTestFailure {
-  bool is_pixel = false;
-  uint64_t ucode_hash = 0;
-  uint32_t ucode_bytes = 0;
-  std::string reason;
-};
-
-struct ShaderTestSnapshot {
-  bool enabled = false;
-  bool spirv_tools_active = false;
-  uint64_t vs_calls = 0;
-  uint64_t ps_calls = 0;
-  uint64_t vs_translated_ok = 0;
-  uint64_t vs_failed = 0;
-  uint64_t ps_translated_ok = 0;
-  uint64_t ps_failed = 0;
-  uint64_t bad_headers = 0;
-  uint64_t invalid_ucode = 0;
-  uint64_t bad_descriptors = 0;
-  uint64_t literal_prefixed = 0;
-  std::vector<ShaderTestFailure> failures;
-};
 
 class NativeRenderer {
  public:
@@ -52,6 +32,7 @@ class NativeRenderer {
 
   bool Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device,
                   rex::ui::vulkan::VulkanPresenter* presenter);
+  void SetMemory(rex::memory::Memory* memory);
   void Shutdown();
 
   // Device creation hook callback (captures HAL D3DDevice* and initial fence state).
@@ -91,6 +72,9 @@ class NativeRenderer {
   // Pre-M1 SPIR-V shader translation smoke test (--ssx_native_shader_test).
   void OnCreateShaderForTest(bool is_pixel, uint8_t* base, uint32_t func_addr);
   ShaderTestSnapshot GetShaderTestSnapshot() const;
+
+  // M1 part B texture manager / dump test mode (--ssx_native_texture_dump).
+  void OnDrawForTextureDump(uint8_t* base, uint32_t dev);
 
   uint64_t swap_count() const noexcept { return swap_count_.load(std::memory_order_relaxed); }
   uint64_t dead_path_hits() const noexcept {
@@ -133,6 +117,8 @@ class NativeRenderer {
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   rex::ui::vulkan::VulkanPresenter* presenter_ = nullptr;
   std::unique_ptr<rex::ui::vulkan::VulkanSubmissionTracker> submission_tracker_;
+  rex::memory::Memory* memory_ = nullptr;
+  std::unique_ptr<TextureManager> texture_manager_;
   bool initialized_ = false;
 
   std::array<FrameCommandSlot, kFrameSlotCount> frame_slots_{};
@@ -165,26 +151,6 @@ class NativeRenderer {
   std::unordered_set<uint32_t> warned_dead_paths_;
   std::atomic<uint64_t> dead_path_hits_{0};
   std::atomic<uint64_t> swap_count_{0};
-
-  mutable std::mutex shader_test_mutex_;
-  bool shader_test_initialized_ = false;
-  bool shader_test_enabled_ = false;
-  bool shader_test_spirv_tools_ok_ = false;
-  std::unique_ptr<rex::graphics::SpirvShaderTranslator> shader_test_translator_;
-  std::unique_ptr<rex::ui::vulkan::SpirvToolsContext> shader_test_spirv_tools_;
-  uint64_t shader_test_vs_calls_ = 0;
-  uint64_t shader_test_ps_calls_ = 0;
-  uint64_t shader_test_vs_ok_ = 0;
-  uint64_t shader_test_vs_failed_ = 0;
-  uint64_t shader_test_ps_ok_ = 0;
-  uint64_t shader_test_ps_failed_ = 0;
-  uint64_t shader_test_bad_headers_ = 0;
-  uint64_t shader_test_invalid_ucode_ = 0;
-  uint64_t shader_test_bad_descriptors_ = 0;
-  uint64_t shader_test_literal_prefixed_ = 0;
-  std::unordered_set<uint64_t> shader_test_vs_hashes_;
-  std::unordered_set<uint64_t> shader_test_ps_hashes_;
-  std::vector<ShaderTestFailure> shader_test_failures_;
 };
 
 }  // namespace ssx::native

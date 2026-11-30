@@ -28,7 +28,9 @@ REXCVAR_DECLARE(bool, ssx_d3d_trace);
   X(82336940, "Sync/Fences", "SignalAsyncResources")                   \
   X(823347A0, "RT/DS/Clear/Resolve", "Clear")                          \
   X(82334860, "RT/DS/Clear/Resolve", "ClearF")                         \
+  X(8232DE30, "Shaders/Input", "CreateVertexDeclaration")              \
   X(8232DEB0, "Shaders/Input", "SetShaderGPRAllocation")               \
+  X(823294C8, "Textures/Resources", "D3DResource_Release")             \
   X(8232D170, "Constants", "SetVertexShaderConstantF")                 \
   X(8232D248, "Constants", "SetPixelShaderConstantF")                  \
   X(8234C9F8, "Constants", "GpuBeginShaderConstantF")                  \

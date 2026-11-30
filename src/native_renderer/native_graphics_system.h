@@ -68,6 +68,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   uint64_t vblank_count() const noexcept {
     return vblank_count_.load(std::memory_order_relaxed);
   }
+  rex::memory::Memory* memory() const noexcept { return memory_; }
 
   // Blocks the calling guest thread until the VBlank interrupt clears
   // *(uint32_t*)(base + sync_flag_guest_addr) to 0 (with a short safety timeout).

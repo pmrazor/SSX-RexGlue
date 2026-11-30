@@ -1,0 +1,284 @@
+// ssx - Native Vulkan texture manager (Milestone M1 part B).
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include <rex/cvar.h>
+#include <rex/graphics/pipeline/texture/load_shader_info.h>
+#include <rex/graphics/pipeline/texture/util.h>
+#include <rex/graphics/vulkan/texture_format_table.h>
+#include <rex/graphics/xenos.h>
+#include <rex/hash.h>
+#include <rex/system/xmemory.h>
+#include <rex/ui/vulkan/device.h>
+#include <rex/ui/vulkan/mem_alloc.h>
+#include <rex/ui/vulkan/single_layout_descriptor_set_pool.h>
+#include <rex/ui/vulkan/submission_tracker.h>
+#include <rex/ui/vulkan/upload_buffer_pool.h>
+
+REXCVAR_DECLARE(std::string, ssx_native_texture_dump);
+
+namespace ssx::native {
+
+struct TextureKey {
+  uint32_t base_page : 17;                           // Physical 4 KiB page (bits 0..16)
+  rex::graphics::xenos::DataDimension dimension : 2;  // 1D / 2DOrStacked / 3D / Cube
+  uint32_t width_minus_1 : 13;
+
+  uint32_t height_minus_1 : 13;
+  uint32_t tiled : 1;
+  uint32_t packed_mips : 1;
+  uint32_t mip_page : 17;
+
+  uint32_t depth_or_array_size_minus_1 : 10;
+  uint32_t pitch : 9;
+  uint32_t mip_max_level : 4;
+  rex::graphics::xenos::TextureFormat format : 6;
+  rex::graphics::xenos::Endian endianness : 2;
+  uint32_t signed_separate : 1;
+
+  uint32_t is_gpu_resident : 1;
+  uint32_t is_valid : 1;
+
+  TextureKey() { MakeInvalid(); }
+  TextureKey(const TextureKey& other) = default;
+  TextureKey& operator=(const TextureKey& other) = default;
+
+  void MakeInvalid() { std::memset(static_cast<void*>(this), 0, sizeof(*this)); }
+
+  struct Hasher {
+    size_t operator()(const TextureKey& key) const { return rex::XXHasher<TextureKey>{}(key); }
+  };
+
+  bool operator==(const TextureKey& other) const {
+    return std::memcmp(this, &other, sizeof(*this)) == 0;
+  }
+  bool operator!=(const TextureKey& other) const { return !(*this == other); }
+
+  uint32_t GetWidth() const { return width_minus_1 + 1u; }
+  uint32_t GetHeight() const { return height_minus_1 + 1u; }
+  uint32_t GetDepthOrArraySize() const { return depth_or_array_size_minus_1 + 1u; }
+
+  rex::graphics::texture_util::TextureGuestLayout GetGuestLayout() const {
+    return rex::graphics::texture_util::GetGuestTextureLayout(
+        dimension, pitch, GetWidth(), GetHeight(), GetDepthOrArraySize(), tiled != 0, format,
+        packed_mips != 0, base_page != 0, mip_max_level);
+  }
+};
+
+struct TextureHandle {
+  VkImage image = VK_NULL_HANDLE;
+  VkImageView view_unsigned = VK_NULL_HANDLE;
+  VkImageView view_signed = VK_NULL_HANDLE;
+  VkFormat host_format_unsigned = VK_FORMAT_UNDEFINED;
+  VkFormat host_format_signed = VK_FORMAT_UNDEFINED;
+  uint32_t host_swizzle = 0;
+  uint8_t swizzled_signs = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t depth_or_layers = 0;
+  uint32_t mip_levels = 0;
+  rex::graphics::xenos::DataDimension dimension =
+      rex::graphics::xenos::DataDimension::k2DOrStacked;
+  rex::graphics::xenos::TextureFormat guest_format =
+      rex::graphics::xenos::TextureFormat::k_8_8_8_8;
+  bool tiled = false;
+  bool is_valid = false;
+};
+
+class TextureManager {
+ public:
+  TextureManager() = default;
+  ~TextureManager();
+
+  TextureManager(const TextureManager&) = delete;
+  TextureManager& operator=(const TextureManager&) = delete;
+
+  bool Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device,
+                  rex::ui::vulkan::VulkanSubmissionTracker* submission_tracker);
+  void SetMemory(rex::memory::Memory* memory) { memory_ = memory; }
+  void Shutdown();
+
+  // Advances the frame counter for per-frame content-hash validation and reclaims
+  // completed staging buffers / descriptor sets.
+  void BeginFrame();
+  void Reclaim(uint64_t completed_submission_index);
+
+  // Reads a 6-dword big-endian Xenos texture fetch constant from:
+  //   1) D3DDevice slot array at dev + 1152 + slot * 24 (slots 0..25), or
+  //   2) a guest D3DTexture header at tex_addr + 28..48 (applying 0xE0000000 +4 KiB
+  //      physical page translation matching sub_823289B8).
+  static rex::graphics::xenos::xe_gpu_texture_fetch_t ReadFetchConstantFromDevice(
+      uint8_t* base, uint32_t dev, uint32_t slot) noexcept;
+  static rex::graphics::xenos::xe_gpu_texture_fetch_t ReadFetchConstantFromD3DTexture(
+      uint8_t* base, uint32_t tex_addr) noexcept;
+
+  // Resolves a fetch constant into a cached host VkImage + VkImageViews, uploading
+  // and untiling guest memory via compute shaders if missing or invalidated.
+  // If external_cmd != VK_NULL_HANDLE, commands are recorded into external_cmd with
+  // external_submission for staging lifetime tracking; otherwise an internal
+  // upload command buffer is recorded and submitted on queue 0.
+  TextureHandle ResolveFetchConstant(
+      const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
+      VkCommandBuffer external_cmd = VK_NULL_HANDLE, uint64_t external_submission = 0);
+
+  // Test mode (--ssx_native_texture_dump): inspects all 26 texture slots on the
+  // guest D3DDevice at a draw call, uploads valid textures, and reads back + dumps
+  // mip 0 of the first 64 distinct non-empty textures as RGBA8 PNGs.
+  void InspectAndDumpBoundTextures(uint8_t* base, uint32_t dev);
+
+  // TODO(M2): Connect rex::memory::Memory::RegisterPhysicalMemoryInvalidationCallback
+  // + EnablePhysicalMemoryAccessCallbacks (for CPU-sourced textures only, never live
+  // GPU-resident resolve targets) to call InvalidatePhysicalRange automatically on
+  // CPU writes instead of relying solely on per-frame content hashing.
+  void InvalidatePhysicalRange(uint32_t phys_start, uint32_t length);
+  void MarkGpuResident(uint32_t phys_base, bool is_gpu_resident);
+
+  void LogSummary() const;
+
+ private:
+  static constexpr uint32_t kGuestTextureSlotCount = 26;
+  static constexpr uint32_t kMaxDumpedTextures = 64;
+  static constexpr size_t kUploadPoolPageSize = 8u * 1024u * 1024u;
+  static constexpr size_t kUploadSlotCount = 4;
+
+  union TextureViewKey {
+    uint32_t value = 0;
+    struct {
+      uint32_t is_signed_separate_view : 1;
+      uint32_t host_swizzle : 12;
+      uint32_t is_array : 1;
+    };
+  };
+
+  struct TextureEntry {
+    TextureKey key;
+    rex::graphics::texture_util::TextureGuestLayout guest_layout{};
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation allocation = VK_NULL_HANDLE;
+    VkFormat image_format = VK_FORMAT_UNDEFINED;
+    VkFormat format_unsigned = VK_FORMAT_UNDEFINED;
+    VkFormat format_signed = VK_FORMAT_UNDEFINED;
+    bool supports_transfer_src = false;
+    VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    std::unordered_map<uint32_t, VkImageView> views;
+    uint64_t content_hash = 0;
+    uint64_t last_validated_frame = 0;
+    uint64_t last_usage_submission = 0;
+    bool uploaded = false;
+    bool invalidated = true;
+    bool gpu_resident = false;
+    uint64_t last_dump_attempt_hash = 0;
+    bool dump_attempted = false;
+  };
+
+  struct UploadCommandSlot {
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    uint64_t submission_index = 0;
+  };
+
+  struct PendingDescFree {
+    size_t pool_index = 0;
+    uint64_t submission_index = 0;
+  };
+
+  struct DeferredDestroyBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint64_t submission_index = 0;
+  };
+
+  bool InitHostFormatTable();
+  bool InitLoadPipelines();
+  void DestroyEntryResources(TextureEntry& entry);
+
+  bool BuildTextureKey(const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
+                       TextureKey& key_out, uint8_t& swizzled_signs_out) const;
+  const rex::graphics::vulkan::TextureHostFormatPair& GetHostFormatPair(
+      const TextureKey& key) const;
+  bool IsSignedVersionSeparateForFormat(const TextureKey& key) const;
+
+  TextureEntry* FindOrCreateEntry(const TextureKey& key);
+  VkImageView GetOrCreateView(TextureEntry& entry, bool is_signed, uint32_t host_swizzle,
+                              bool is_array);
+
+  uint64_t ComputeContentFingerprint(const TextureEntry& entry) const;
+
+  bool EnsureScratchBuffer(VkDeviceSize required_bytes);
+  bool EnsureReadbackBuffer(VkDeviceSize required_bytes);
+  bool AcquireSourceUploadBuffer(uint64_t submission_index, const void* src_bytes,
+                                 size_t copy_bytes, size_t aligned_range_bytes,
+                                 size_t offset_alignment, VkBuffer& buffer_out,
+                                 VkDeviceSize& offset_out);
+
+  bool UploadTextureData(TextureEntry& entry, VkCommandBuffer external_cmd,
+                         uint64_t external_submission);
+  bool RecordUploadCommands(TextureEntry& entry, VkCommandBuffer cmd, uint64_t submission_index,
+                            std::vector<size_t>& allocated_desc_sets_out);
+
+  bool DumpTextureMip0ToPng(TextureEntry& entry, uint32_t host_swizzle);
+
+  const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
+  rex::ui::vulkan::VulkanSubmissionTracker* submission_tracker_ = nullptr;
+  rex::memory::Memory* memory_ = nullptr;
+  bool initialized_ = false;
+
+  VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
+  std::unique_ptr<rex::ui::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
+
+  std::array<rex::graphics::vulkan::TextureHostFormatPair, 64> host_formats_{};
+
+  VkDescriptorSetLayout load_ssbo_desc_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout load_pipeline_layout_ = VK_NULL_HANDLE;
+  std::unique_ptr<rex::ui::vulkan::SingleLayoutDescriptorSetPool> load_desc_pool_;
+  std::array<VkPipeline, rex::graphics::texture_load::kLoadShaderCount> load_pipelines_{};
+
+  VkBuffer scratch_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory scratch_buffer_memory_ = VK_NULL_HANDLE;
+  VkDeviceSize scratch_buffer_size_ = 0;
+
+  VkBuffer readback_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory readback_buffer_memory_ = VK_NULL_HANDLE;
+  uint32_t readback_buffer_memory_type_ = UINT32_MAX;
+  VkDeviceSize readback_buffer_size_ = 0;
+  void* readback_mapped_ = nullptr;
+
+  std::array<UploadCommandSlot, kUploadSlotCount> upload_slots_{};
+  size_t next_upload_slot_ = 0;
+
+  std::deque<PendingDescFree> pending_desc_frees_;
+  std::deque<DeferredDestroyBuffer> deferred_destroy_buffers_;
+
+  std::unordered_map<TextureKey, TextureEntry, TextureKey::Hasher> textures_;
+  uint64_t current_frame_ = 1;
+
+  bool dump_enabled_ = false;
+  bool dump_dir_created_ = false;
+  std::filesystem::path dump_dir_;
+  std::unordered_set<TextureKey, TextureKey::Hasher> dumped_keys_;
+  uint32_t dumped_png_count_ = 0;
+
+  mutable std::mutex stats_mutex_;
+  std::array<uint64_t, 64> distinct_by_format_{};
+  std::array<uint64_t, 64> uploads_by_format_{};
+  uint64_t total_resolve_calls_ = 0;
+  uint64_t total_cache_hits_ = 0;
+  uint64_t total_reuploads_hash_changed_ = 0;
+  uint64_t total_upload_failures_ = 0;
+  uint64_t total_invalid_fetch_ = 0;
+  uint64_t dump_skipped_all_zero_ = 0;
+  uint64_t dump_readback_failures_ = 0;
+};
+
+}  // namespace ssx::native

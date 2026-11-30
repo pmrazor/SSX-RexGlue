@@ -102,6 +102,7 @@ rex::X_STATUS NativeGraphicsSystem::SetupGuestGpu(
   memory_ = function_dispatcher->memory();
   function_dispatcher_ = function_dispatcher;
   kernel_state_ = kernel_state;
+  NativeRenderer::Get().SetMemory(memory_);
 
   if (!provider_) {
     CreateProvider(false);

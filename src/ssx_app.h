@@ -14,6 +14,7 @@
 #include "native_renderer/d3d_hooks.h"
 #include "native_renderer/native_graphics_system.h"
 #include "native_renderer/native_renderer.h"
+#include "native_renderer/shader_manager.h"
 
 REXCVAR_DECLARE(bool, ssx_show_fps);
 
@@ -63,6 +64,9 @@ class SsxApp : public rex::ReXApp {
     diagnostics_flushed_ = true;
     if (ssx::native::IsEnabled()) {
       ssx::native::NativeRenderer::Get().LogSummary();
+    }
+    if (ssx::native::IsVsPatchTestEnabled()) {
+      ssx::native::ShaderManager::Get().LogPatchTestSummary();
     }
     ssx::D3dTraceShutdown();
   }

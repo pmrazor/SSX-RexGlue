@@ -10,14 +10,16 @@ struct PPCContext;
 
 REXCVAR_DECLARE(std::string, ssx_renderer);
 REXCVAR_DECLARE(bool, ssx_native_shader_test);
+REXCVAR_DECLARE(bool, ssx_native_vs_patch_test);
 
 namespace ssx::native {
 
 // Caches whether --ssx_renderer=native is active (called during app setup).
 void InitHooksMode() noexcept;
 
-// Fast-path mode query used by consolidated D3D9 hooks.
+// Fast-path mode queries used by consolidated D3D9 hooks.
 bool IsEnabled() noexcept;
+bool IsVsPatchTestEnabled() noexcept;
 
 // Native implementation of sub_8233D770 (Swap), called from src/overrides.cpp.
 void OnSwap(PPCContext& ctx, uint8_t* base);

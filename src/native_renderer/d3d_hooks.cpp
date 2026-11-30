@@ -22,6 +22,8 @@
 #include "d3d_trace.h"
 #include "native_renderer/native_graphics_system.h"
 #include "native_renderer/native_renderer.h"
+#include "native_renderer/texture_manager.h"
+#include "native_renderer/shader_manager.h"
 
 REXCVAR_DEFINE_STRING(ssx_renderer, "xenos", "SSX",
                       "Renderer backend: 'xenos' (default GPU emulation plugin) or 'native' "
@@ -33,6 +35,10 @@ REXCVAR_DEFINE_BOOL(ssx_native_shader_test, false, "SSX",
                     "Smoke-test SpirvShaderTranslator on guest VS/PS microcode in "
                     "--ssx_renderer=native mode.");
 
+REXCVAR_DEFINE_BOOL(ssx_native_vs_patch_test, false, "SSX",
+                    "Verify byte-for-byte parity of host VS vfetch/interpolator patching "
+                    "against guest d3d9 in --ssx_renderer=xenos mode.");
+
 // Swap scheduler (sub_8233C870, hooked in src/overrides.cpp for --ssx_present_interval).
 extern "C" REX_FUNC(sub_8233C870);
 
@@ -40,9 +46,14 @@ namespace {
 
 std::atomic<bool> g_native_enabled{false};
 std::atomic<bool> g_native_shader_test{false};
+std::atomic<bool> g_native_texture_dump{false};
+std::atomic<bool> g_vs_patch_test{false};
 // True on the thread currently inside Direct3D_CreateDevice(HAL) so internal
 // startup calls build the authentic guest D3DDevice struct.
 thread_local bool g_in_create_device = false;
+// Tracks whether sub_8233F5D0 or sub_8233F3C0 ran inside the current sub_8233F710 call.
+thread_local uint32_t g_f710_patch_ran_depth = 0;
+thread_local bool g_f710_patch_ran = false;
 
 inline bool UseNativePath() noexcept {
   return g_native_enabled.load(std::memory_order_relaxed) && !g_in_create_device;
@@ -128,12 +139,26 @@ namespace ssx::native {
 
 void InitHooksMode() noexcept {
   const bool native = (REXCVAR_GET(ssx_renderer) == "native");
+  const bool patch_test_req = REXCVAR_GET(ssx_native_vs_patch_test);
+  if (native && patch_test_req) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true, std::memory_order_relaxed)) {
+      REXLOG_WARN(
+          "--ssx_native_vs_patch_test requires --ssx_renderer=xenos (guest Draw* is suppressed "
+          "in native mode); parity test disabled.");
+    }
+  }
   g_native_enabled.store(native, std::memory_order_release);
   g_native_shader_test.store(native && REXCVAR_GET(ssx_native_shader_test),
                              std::memory_order_release);
+  g_native_texture_dump.store(native && !REXCVAR_GET(ssx_native_texture_dump).empty(),
+                              std::memory_order_release);
+  g_vs_patch_test.store(!native && patch_test_req, std::memory_order_release);
 }
 
 bool IsEnabled() noexcept { return g_native_enabled.load(std::memory_order_relaxed); }
+
+bool IsVsPatchTestEnabled() noexcept { return g_vs_patch_test.load(std::memory_order_relaxed); }
 
 void OnSwap(PPCContext& ctx, uint8_t* base) {
   const uint32_t dev = ctx.r3.u32;
@@ -590,6 +615,9 @@ REX_HOOK_RAW(sub_82335488) {
     __imp__sub_82335488(ctx, base);
     return;
   }
+  if (g_native_texture_dump.load(std::memory_order_relaxed)) [[unlikely]] {
+    ssx::native::NativeRenderer::Get().OnDrawForTextureDump(base, ctx.r3.u32);
+  }
   ClearDirtyStateBitmasks(base, ctx.r3.u32);
   ctx.r3.u64 = 0;
 }
@@ -604,6 +632,9 @@ REX_HOOK_RAW(sub_823358A0) {
     __imp__sub_823358A0(ctx, base);
     return;
   }
+  if (g_native_texture_dump.load(std::memory_order_relaxed)) [[unlikely]] {
+    ssx::native::NativeRenderer::Get().OnDrawForTextureDump(base, ctx.r3.u32);
+  }
   ClearDirtyStateBitmasks(base, ctx.r3.u32);
   ctx.r3.u64 = 0;
 }
@@ -617,6 +648,9 @@ REX_HOOK_RAW(sub_82334E60) {
   if (!UseNativePath()) {
     __imp__sub_82334E60(ctx, base);
     return;
+  }
+  if (g_native_texture_dump.load(std::memory_order_relaxed)) [[unlikely]] {
+    ssx::native::NativeRenderer::Get().OnDrawForTextureDump(base, ctx.r3.u32);
   }
   ClearDirtyStateBitmasks(base, ctx.r3.u32);
   ctx.r3.u64 = 0;
@@ -738,10 +772,10 @@ SSX_D3D_NEVER_RUN_APIS(DEFINE_NEVER_RUN_CONSOLIDATED_HOOK)
 #undef DEFINE_NEVER_RUN_CONSOLIDATED_HOOK
 
 // ============================================================================
-// Shaders (CreateVertexShader / CreatePixelShader)
+// Shaders, Vertex Declarations & VS Patch Parity Test
 // ============================================================================
 
-// CreateVertexShader (0x8232D9A8): r3=pFunction (X360 compiled shader container)
+// CreateVertexShader (0x8232D9A8): r3=pFunction, returns D3DVertexShader* in r3.
 REX_EXTERN(__imp__sub_8232D9A8);
 REX_HOOK_RAW(sub_8232D9A8) {
   const uint32_t func_addr = ctx.r3.u32;
@@ -752,9 +786,13 @@ REX_HOOK_RAW(sub_8232D9A8) {
     ssx::native::NativeRenderer::Get().OnCreateShaderForTest(/*is_pixel=*/false, base, func_addr);
   }
   __imp__sub_8232D9A8(ctx, base);
+  if (ctx.r3.u32 != 0u &&
+      (ssx::native::IsEnabled() || g_vs_patch_test.load(std::memory_order_relaxed))) {
+    ssx::native::ShaderManager::Get().OnCreateVertexShader(base, func_addr, ctx.r3.u32);
+  }
 }
 
-// CreatePixelShader (0x8232D5C8): r3=pFunction (X360 compiled shader container)
+// CreatePixelShader (0x8232D5C8): r3=pFunction, returns D3DPixelShader* in r3.
 REX_EXTERN(__imp__sub_8232D5C8);
 REX_HOOK_RAW(sub_8232D5C8) {
   const uint32_t func_addr = ctx.r3.u32;
@@ -765,4 +803,126 @@ REX_HOOK_RAW(sub_8232D5C8) {
     ssx::native::NativeRenderer::Get().OnCreateShaderForTest(/*is_pixel=*/true, base, func_addr);
   }
   __imp__sub_8232D5C8(ctx, base);
+  if (ctx.r3.u32 != 0u &&
+      (ssx::native::IsEnabled() || g_vs_patch_test.load(std::memory_order_relaxed))) {
+    ssx::native::ShaderManager::Get().OnCreatePixelShader(base, func_addr, ctx.r3.u32);
+  }
+}
+
+// CreateVertexDeclaration (0x8232DE30): r3=pElements, returns D3DVertexDeclaration* in r3.
+REX_EXTERN(__imp__sub_8232DE30);
+REX_HOOK_RAW(sub_8232DE30) {
+  const uint32_t elems_addr = ctx.r3.u32;
+  if (ssx::D3dTraceEnabled()) [[unlikely]] {
+    ssx::D3dTraceSharedSimple(ssx::SharedSimpleApi::kApi_8232DE30);
+  }
+  __imp__sub_8232DE30(ctx, base);
+  if (ctx.r3.u32 != 0u &&
+      (ssx::native::IsEnabled() || g_vs_patch_test.load(std::memory_order_relaxed))) {
+    ssx::native::ShaderManager::Get().OnCreateVertexDeclaration(base, elems_addr, ctx.r3.u32);
+  }
+}
+
+// D3DResource_Release (0x823294C8): r3=pResource, returns new refcount in r3 (0 if freed).
+REX_EXTERN(__imp__sub_823294C8);
+REX_HOOK_RAW(sub_823294C8) {
+  const uint32_t res_addr = ctx.r3.u32;
+  if (ssx::D3dTraceEnabled()) [[unlikely]] {
+    ssx::D3dTraceSharedSimple(ssx::SharedSimpleApi::kApi_823294C8);
+  }
+  __imp__sub_823294C8(ctx, base);
+  if (ctx.r3.u32 == 0u &&
+      (ssx::native::IsEnabled() || g_vs_patch_test.load(std::memory_order_relaxed))) {
+    ssx::native::ShaderManager::Get().OnResourceReleased(res_addr);
+  }
+}
+
+// Draw-time VS/PS coordinator (0x8233F710): r3=dev, r4=dirty16.
+REX_EXTERN(__imp__sub_8233F710);
+REX_HOOK_RAW(sub_8233F710) {
+  if (!g_vs_patch_test.load(std::memory_order_relaxed)) [[likely]] {
+    __imp__sub_8233F710(ctx, base);
+    return;
+  }
+  const uint32_t dev = ctx.r3.u32;
+  ++g_f710_patch_ran_depth;
+  if (g_f710_patch_ran_depth == 1u) {
+    g_f710_patch_ran = false;
+  }
+  __imp__sub_8233F710(ctx, base);
+  const bool ran_patcher = g_f710_patch_ran;
+  --g_f710_patch_ran_depth;
+  ssx::native::ShaderManager::Get().RecordF710Call(base, dev, ran_patcher);
+}
+
+// Fast in-place pPhys vfetch patch / cache check (0x8233F5D0):
+//   r3=dev, r4=pVS, r5=pVDecl, r6=slot. Returns 1 in r3 on success/hit, 0 to fall back to F3C0.
+REX_EXTERN(__imp__sub_8233F5D0);
+REX_HOOK_RAW(sub_8233F5D0) {
+  if (!g_vs_patch_test.load(std::memory_order_relaxed)) [[likely]] {
+    __imp__sub_8233F5D0(ctx, base);
+    return;
+  }
+  const uint32_t dev = ctx.r3.u32;
+  const uint32_t vs_addr = ctx.r4.u32;
+  const uint32_t vdecl_addr = ctx.r5.u32;
+  const uint32_t slot = ctx.r6.u32;
+  __imp__sub_8233F5D0(ctx, base);
+  if (ctx.r3.u32 != 0u) {
+    g_f710_patch_ran = true;
+    ssx::native::ShaderManager::Get().VerifyGuestPatchedVsF5D0(base, dev, vs_addr, vdecl_addr,
+                                                              slot);
+  }
+}
+
+// Ring-buffer IM_LOAD_IMMEDIATE + F280/EAD0 fallback (0x8233F3C0):
+//   r3=dev, r4=interp_mismatch, r5=pVS, r6=sq_prog_ptr, r7=pVDecl, r8=vs_sub, r9=ps_sub, r10=slot.
+REX_EXTERN(__imp__sub_8233F3C0);
+REX_HOOK_RAW(sub_8233F3C0) {
+  if (!g_vs_patch_test.load(std::memory_order_relaxed)) [[likely]] {
+    __imp__sub_8233F3C0(ctx, base);
+    return;
+  }
+  const uint32_t dev = ctx.r3.u32;
+  const bool interp_mismatch = (ctx.r4.u32 != 0u);
+  const uint32_t vs_addr = ctx.r5.u32;
+  const uint32_t sq_prog_ptr = ctx.r6.u32;
+  const uint32_t vdecl_addr = ctx.r7.u32;
+  const uint32_t vs_sub = ctx.r8.u32;
+  const uint32_t ps_sub = ctx.r9.u32;
+  const uint32_t slot = ctx.r10.u32;
+
+  const uint32_t pre_wptr = IsPlausibleGuestAddr(dev) ? LoadGuestU32(base, dev + 48u) : 0u;
+  const uint32_t pre_sq_prog =
+      IsPlausibleGuestAddr(sq_prog_ptr) ? LoadGuestU32(base, sq_prog_ptr) : 0u;
+
+  __imp__sub_8233F3C0(ctx, base);
+  g_f710_patch_ran = true;
+
+  if (!IsPlausibleGuestAddr(dev) || !IsPlausibleGuestAddr(vs_sub)) {
+    return;
+  }
+  const uint32_t post_wptr = LoadGuestU32(base, dev + 48u);
+  const uint32_t ucode_bytes = LoadGuestU32(base, vs_sub + 4u);
+  const uint32_t ucode_dwords = ucode_bytes >> 2;
+  if (post_wptr == pre_wptr || ucode_bytes == 0u || (ucode_bytes % 4u) != 0u ||
+      post_wptr <= ucode_bytes + 8u) {
+    return;
+  }
+  const uint32_t r24 = post_wptr - ucode_bytes;
+  const uint32_t expected_hdr = 0xC0002B00u | (((ucode_dwords + 1u) & 0x3FFFu) << 16);
+  if (LoadGuestU32(base, r24 - 8u) != expected_hdr ||
+      LoadGuestU32(base, r24) != (ucode_dwords & 0x3FFFu)) {
+    REXLOG_WARN("VS patch parity: unexpected IM_LOAD_IMMEDIATE ring layout at 0x{:08X} "
+                "(hdr=0x{:08X} exp=0x{:08X}, dw=0x{:08X} exp=0x{:08X})",
+                r24, LoadGuestU32(base, r24 - 8u), expected_hdr, LoadGuestU32(base, r24),
+                ucode_dwords & 0x3FFFu);
+    return;
+  }
+  const uint32_t r26 = r24 + 4u;
+  const uint32_t post_sq_prog =
+      IsPlausibleGuestAddr(sq_prog_ptr) ? LoadGuestU32(base, sq_prog_ptr) : 0u;
+  ssx::native::ShaderManager::Get().VerifyGuestPatchedVsF3C0(
+      base, dev, interp_mismatch, vs_addr, vdecl_addr, vs_sub, ps_sub, slot, r26, pre_sq_prog,
+      post_sq_prog);
 }

@@ -106,6 +106,13 @@ histograms, shader blob counts, and dead-path checks, overwriting
 distinct VS/PS microcode program via `SpirvShaderTranslator` and logs OK/failed
 counts at shutdown and in `ssx_d3d_trace.txt`; malformed microcode is skipped, counted and
 its container dumped as `ssx_shader_reject_*.bin` in the working directory, at most 16),
+`--ssx_native_texture_dump=<dir>` (with `--ssx_renderer=native`, decodes and
+uploads bound textures at each draw call, dumps mip 0 of the first 64 distinct
+non-empty textures as RGBA8 PNGs into `<dir>`, and logs a per-format summary at
+exit),
+`--ssx_native_vs_patch_test` (with `--ssx_renderer=xenos`, verifies byte-for-byte
+parity between the host vertex-fetch/interpolator patcher and guest `d3d9.lib` across
+all draws, reporting match/mismatch counts at shutdown and in `ssx_d3d_trace.txt`),
 `--d3d12_gpu_profile` (GPU time per category),
 `--d3d12_log_texture_loads`, `--d3d12_diagnose_invalid_command_lists`,
 `--log_wait_stats`, `--log_resolves`, `--dump_shaders=<dir>` (also SPIR-V on

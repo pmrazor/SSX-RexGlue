@@ -23,8 +23,10 @@
 | `src/ssx_app.h` | `SsxApp` (`rex::ReXApp` subclass); wires `NativeGraphicsSystem` in native mode and creates/destroys the FPS overlay |
 | `src/overrides.cpp` | Guest hooks and the `ssx_*` cvars |
 | `src/native_renderer/native_graphics_system.{h,cpp}` | `IGraphicsSystem` implementation for `--ssx_renderer=native` (VulkanPresenter, GPU MMIO `0x7FC80000`, VBlank thread, no Xenos CP) |
-| `src/native_renderer/native_renderer.{h,cpp}` | Native Vulkan D3D9 HLE renderer (host fence timeline, async resource sync, M0 clear output, `--ssx_native_shader_test` SPIR-V smoke test via `rex::shader`) |
-| `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native` (including `CreateVertexShader`/`CreatePixelShader` shader test) and `--ssx_d3d_trace` |
+| `src/native_renderer/native_renderer.{h,cpp}` | Native Vulkan D3D9 HLE renderer (host fence timeline, async resource sync, M0 clear output) |
+| `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, VMA `VkImage` cache, `--ssx_native_texture_dump` PNG readback test) |
+| `src/native_renderer/shader_manager.{h,cpp}` | Guest VS/PS/VDecl registry, host XDK vfetch/interpolator patcher, `SpirvShaderTranslator` SPIR-V cache, `--ssx_native_shader_test` & `--ssx_native_vs_patch_test` |
+| `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native`, `--ssx_native_vs_patch_test`, and `--ssx_d3d_trace` |
 | `src/d3d_trace.h`, `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
 | `src/fps_overlay.h`, `src/frame_stats.h` | ImGui FPS overlay and the guest frame stats it displays |
 | `src/crash_handler.cpp` | Windows crash reporting to `ssx_crash.txt` |
@@ -68,7 +70,7 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   0 = uncapped), `--ssx_present_interval` (guest vblanks per flip),
   `--video_mode_refresh_rate` (240 → 120 fps), `--resolution_scale=2`,
   `--render_target_path_d3d12=rov`, `--gpu_backend=vulkan|d3d12`, `--ssx_show_fps`,
-  `--ssx_d3d_trace`, `--ssx_native_shader_test`.
+  `--ssx_d3d_trace`, `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_vs_patch_test`.
 - Crash reports go to `ssx_crash.txt` next to the exe. Symbolize offsets with
   `llvm-symbolizer --obj=<exe or dll> --relative-address 0x...`. On Windows the ssx
   Release build emits `ssx.pdb` (`-gline-tables-only -gcodeview` + `/DEBUG` on the `ssx`
