@@ -30,7 +30,7 @@
 | `src/native_renderer/render_target_manager.{h,cpp}` | Host color and depth/stencil EDRAM render target image cache (`RenderTargetManager`) |
 | `src/native_renderer/pipeline_cache.{h,cpp}` | Descriptor set/pipeline layouts, SPIR-V `VkShaderModule`, `VkSampler`, and graphics `VkPipeline` cache |
 | `src/native_renderer/vk_extra_functions.h` | Extra device-level Vulkan functions (`vkCmdCopyImage`, `vkCmdBlitImage`, `vkCmdResolveImage`, `vkCmdClearDepthStencilImage`) |
-| `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, image cache, color resolve copies, `--ssx_native_texture_dump` PNG readback test) |
+| `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, image cache with physical-memory write-watch invalidation of CPU-written textures (`--ssx_native_texture_watch`, `--ssx_native_texture_stats`), color resolve copies, `--ssx_native_texture_dump` PNG readback test) |
 | `src/native_renderer/shader_manager.{h,cpp}` | Guest VS/PS/VDecl registry, host XDK vfetch/interpolator patcher, `SpirvShaderTranslator` SPIR-V cache, `--ssx_native_shader_test` & `--ssx_native_vs_patch_test` |
 | `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native`, `--ssx_native_vs_patch_test`, and `--ssx_d3d_trace` |
 | `src/d3d_trace.h`, `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
@@ -77,7 +77,8 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--video_mode_refresh_rate` (240 → 120 fps), `--resolution_scale=2`,
   `--render_target_path_d3d12=rov`, `--gpu_backend=vulkan|d3d12`, `--ssx_show_fps`,
   `--ssx_d3d_trace`, `--ssx_native_draws`, `--ssx_native_draw_log_frames`,
-  `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_vs_patch_test`.
+  `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_texture_watch`,
+  `--ssx_native_texture_stats`, `--ssx_native_vs_patch_test`.
 - `tools/compare_shots.ps1 -Reference <xenos shots dir> -Test <native shots dir>` pairs
   `shot_NNNNs.png` by timestamp (±`-MaxSkew` s), prints SSIM / mean abs diff / R-B-swap hint per
   pair, writes `report.csv`, diff and side-by-side PNGs to `<Test>\compare`; exit 1 if any SSIM < `-Threshold`.

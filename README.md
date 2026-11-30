@@ -143,6 +143,11 @@ its container dumped as `ssx_shader_reject_*.bin` in the working directory, at m
 uploads bound textures at each draw call, dumps mip 0 of the first 64 distinct
 non-empty textures as RGBA8 PNGs into `<dir>`, and logs a per-format summary at
 exit),
+`--ssx_native_texture_watch` (default `true`; with `--ssx_renderer=native`, detects
+CPU writes into cached textures via physical-memory write watches; `false` rehashes
+every cached texture's guest memory each frame, which is slow),
+`--ssx_native_texture_stats` (with `--ssx_renderer=native`, logs texture validation
+counters once per second),
 `--ssx_native_vs_patch_test` (with `--ssx_renderer=xenos`, verifies byte-for-byte
 parity between the host vertex-fetch/interpolator patcher and guest `d3d9.lib` across
 all draws, reporting match/mismatch counts at shutdown and in `ssx_d3d_trace.txt`),

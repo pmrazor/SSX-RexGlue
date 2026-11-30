@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -26,6 +27,13 @@ REXCVAR_DEFINE_STRING(
     ssx_native_texture_dump, "", "SSX",
     "Directory to dump mip 0 of the first 64 distinct textures as PNGs in --ssx_renderer=native "
     "mode.");
+
+REXCVAR_DEFINE_BOOL(
+    ssx_native_texture_watch, true, "SSX",
+    "Detect CPU writes into cached native-renderer textures with physical-memory write watches. "
+    "false falls back to rehashing guest memory of every cached texture once per frame (slow).");
+REXCVAR_DEFINE_BOOL(ssx_native_texture_stats, false, "SSX",
+                    "Log native texture validation stats (hashing, write-watch) once per second.");
 
 namespace ssx::native {
 
@@ -700,6 +708,10 @@ bool TextureManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
 }
 
 void TextureManager::Shutdown() {
+  if (memory_ && invalidation_handle_) {
+    memory_->UnregisterPhysicalMemoryInvalidationCallback(invalidation_handle_);
+    invalidation_handle_ = nullptr;
+  }
   if (!vulkan_device_) {
     return;
   }
@@ -1187,8 +1199,145 @@ void TextureManager::DestroyEntryResources(TextureEntry& entry) {
   entry.allocation = VK_NULL_HANDLE;
 }
 
+void TextureManager::LogPerfStats() {
+  ++stat_frames_;
+  const uint64_t now_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count());
+  if (stat_last_log_ns_ == 0) {
+    stat_last_log_ns_ = now_ns;
+    return;
+  }
+  if (now_ns - stat_last_log_ns_ < 1000000000ull) {
+    return;
+  }
+  REXLOG_INFO(
+      "TexStats: frames={} entries={} hash_calls={} hash_MiB={:.1f} hash_ms={:.2f} "
+      "dirty_uploads={} arms={} scans={} cb_calls={} cb_pages={} uploads={} upload_ms={:.2f}",
+      stat_frames_, textures_.size(), stat_hash_calls_, double(stat_hash_bytes_) / 1048576.0,
+      double(stat_hash_ns_) / 1e6, stat_dirty_uploads_, stat_arm_calls_, stat_scans_,
+      stat_callbacks_.exchange(0), stat_callback_pages_.exchange(0), stat_uploads_,
+      double(stat_upload_ns_) / 1e6);
+  stat_hash_calls_ = stat_hash_bytes_ = stat_hash_ns_ = stat_dirty_uploads_ = stat_arm_calls_ =
+      stat_scans_ = stat_frames_ = stat_uploads_ = stat_upload_ns_ = 0;
+  stat_last_log_ns_ = now_ns;
+  stat_dirty_log_budget_ = 4;
+}
+
+void TextureManager::SetMemory(rex::memory::Memory* memory) {
+  if (memory_ == memory) {
+    return;
+  }
+  if (memory_ && invalidation_handle_) {
+    memory_->UnregisterPhysicalMemoryInvalidationCallback(invalidation_handle_);
+    invalidation_handle_ = nullptr;
+  }
+  memory_ = memory;
+  if (memory_ && REXCVAR_GET(ssx_native_texture_watch)) {
+    if (!page_epoch_) {
+      page_epoch_ = std::make_unique<std::atomic<uint32_t>[]>(kPhysicalPages);
+      for (uint32_t i = 0; i < kPhysicalPages; ++i) {
+        page_epoch_[i].store(0, std::memory_order_relaxed);
+      }
+    }
+    invalidation_handle_ =
+        memory_->RegisterPhysicalMemoryInvalidationCallback(&MemoryInvalidationThunk, this);
+  }
+}
+
+std::pair<uint32_t, uint32_t> TextureManager::MemoryInvalidationThunk(void* context,
+                                                                       uint32_t start,
+                                                                       uint32_t length,
+                                                                       bool exact_range) {
+  // Unwatch (and treat as written) the touched pages, widened to 64 KiB blocks unless the exact
+  // range is required: CPU code rewriting a dynamic texture touches many pages per frame, and one
+  // fault per 4 KiB page is expensive. Guest physical allocations are 64 KiB aligned. Entries
+  // re-arm themselves when next used.
+  const uint32_t align = exact_range ? 0xFFFu : 0xFFFFu;
+  const uint32_t first = start & ~align;
+  const uint32_t last_excl = uint32_t(std::min<uint64_t>(
+      (uint64_t(start) + length + align) & ~uint64_t(align), 0x20000000ull));
+  static_cast<TextureManager*>(context)->OnPhysicalWrite(first, last_excl - first);
+  return {first, last_excl - first};
+}
+
+void TextureManager::OnPhysicalWrite(uint32_t start, uint32_t length) {
+  if (length == 0u || start >= kPhysicalMemBytes) {
+    return;
+  }
+  const uint32_t end = uint32_t(std::min<uint64_t>(uint64_t(start) + length, kPhysicalMemBytes));
+  const uint32_t epoch = write_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1u;
+  const uint32_t first_page = start >> 12;
+  const uint32_t last_page = (end - 1u) >> 12;
+  for (uint32_t p = first_page; p <= last_page; ++p) {
+    page_epoch_[p].store(epoch, std::memory_order_release);
+  }
+  stat_callbacks_.fetch_add(1, std::memory_order_relaxed);
+  stat_callback_pages_.fetch_add(last_page - first_page + 1u, std::memory_order_relaxed);
+}
+
+void TextureManager::ArmEntry(TextureEntry& entry) {
+  if (!invalidation_handle_ || !memory_) {
+    entry.watched = false;
+    return;
+  }
+  // Snapshot the epoch before arming and before the data is read: a write after this point
+  // either faults (and bumps the epoch) or is already visible to the upcoming upload.
+  entry.watch_epoch = write_epoch_.load(std::memory_order_acquire);
+  entry.checked_epoch = entry.watch_epoch;
+  const auto arm = [&](uint32_t page, uint32_t bytes) {
+    if (page == 0u || bytes == 0u) {
+      return;
+    }
+    const uint32_t phys = page << 12;
+    if (phys >= kPhysicalMemBytes) {
+      return;
+    }
+    const uint32_t len = std::min(bytes, kPhysicalMemBytes - phys);
+    memory_->EnablePhysicalMemoryAccessCallbacks(phys, (len + 0xFFFu) & ~0xFFFu, true, false);
+  };
+  arm(entry.key.base_page, entry.guest_layout.base.level_data_extent_bytes);
+  arm(entry.key.mip_page, entry.guest_layout.mips_total_extent_bytes);
+  entry.watched = true;
+  ++stat_arm_calls_;
+}
+
+bool TextureManager::IsEntryDirty(TextureEntry& entry) {
+  if (!entry.watched) {
+    return true;
+  }
+  const uint32_t global_epoch = write_epoch_.load(std::memory_order_acquire);
+  if (global_epoch == entry.checked_epoch) {
+    return false;
+  }
+  ++stat_scans_;
+  const auto scan = [&](uint32_t page, uint32_t bytes) {
+    if (page == 0u || bytes == 0u || (page << 12) >= kPhysicalMemBytes) {
+      return false;
+    }
+    const uint32_t last =
+        std::min<uint32_t>(page + ((bytes - 1u) >> 12), kPhysicalPages - 1u);
+    for (uint32_t p = page; p <= last; ++p) {
+      // Signed distance handles epoch wrap-around.
+      if (int32_t(page_epoch_[p].load(std::memory_order_acquire) - entry.watch_epoch) > 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (scan(entry.key.base_page, entry.guest_layout.base.level_data_extent_bytes) ||
+      scan(entry.key.mip_page, entry.guest_layout.mips_total_extent_bytes)) {
+    return true;
+  }
+  entry.checked_epoch = global_epoch;
+  return false;
+}
+
 void TextureManager::BeginFrame() {
   ++current_frame_;
+  if (REXCVAR_GET(ssx_native_texture_stats)) {
+    LogPerfStats();
+  }
   if (submission_tracker_) {
     Reclaim(submission_tracker_->UpdateAndGetCompletedSubmission());
   }
@@ -1591,8 +1740,8 @@ uint64_t TextureManager::ComputeContentFingerprint(const TextureEntry& entry) co
   if (!memory_) {
     return 0;
   }
-  constexpr uint32_t kPhysicalMemBytes = 0x20000000u;
   uint64_t h = 14695981039346656037ull;
+  ++stat_hash_calls_;
   const bool tiled = entry.key.tiled != 0;
   const uint32_t base_phys = entry.key.base_page << 12;
   const uint32_t base_size =
@@ -1603,6 +1752,7 @@ uint64_t TextureManager::ComputeContentFingerprint(const TextureEntry& entry) co
   if (base_size > 0u) {
     const uint8_t* ptr = memory_->TranslatePhysical<const uint8_t*>(base_phys);
     if (ptr) {
+      stat_hash_bytes_ += base_size;
       h ^= uint64_t(base_size) * 0x9E3779B97F4A7C15ull;
       h = HashExtent(ptr, base_size, tiled, 2u * 1024u * 1024u, h);
     }
@@ -1615,6 +1765,7 @@ uint64_t TextureManager::ComputeContentFingerprint(const TextureEntry& entry) co
   if (mips_size > 0u) {
     const uint8_t* mptr = memory_->TranslatePhysical<const uint8_t*>(mip_phys);
     if (mptr) {
+      stat_hash_bytes_ += mips_size;
       h ^= uint64_t(mips_size) * 0xBF58476D1CE4E5B9ull;
       h = HashExtent(mptr, mips_size, tiled, 1u * 1024u * 1024u, h);
     }
@@ -2357,24 +2508,57 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
     return out;
   }
 
+  const bool use_watch = invalidation_handle_ != nullptr;
   bool needs_upload = !entry->uploaded || entry->invalidated;
   bool hash_changed = false;
-  if (!needs_upload && !entry->gpu_resident && entry->last_validated_frame != current_frame_) {
-    const uint64_t fp = ComputeContentFingerprint(*entry);
-    entry->last_validated_frame = current_frame_;
-    if (fp != entry->content_hash) {
-      needs_upload = true;
-      hash_changed = true;
+  if (!needs_upload && !entry->gpu_resident) {
+    if (use_watch) {
+      if (IsEntryDirty(*entry)) {
+        needs_upload = true;
+        hash_changed = true;
+        ++stat_dirty_uploads_;
+        if (REXCVAR_GET(ssx_native_texture_stats) && stat_dirty_log_budget_ > 0) {
+          --stat_dirty_log_budget_;
+          REXLOG_INFO("TexStats: dirty re-upload {}x{} fmt={} tiled={} base_page={:#x} base_bytes={} mips_bytes={}",
+                      key.GetWidth(), key.GetHeight(), FormatInfo::Get(key.format)->name,
+                      uint32_t(key.tiled), uint32_t(key.base_page),
+                      entry->guest_layout.base.level_data_extent_bytes,
+                      entry->guest_layout.mips_total_extent_bytes);
+        }
+      }
+    } else if (entry->last_validated_frame != current_frame_) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const uint64_t fp = ComputeContentFingerprint(*entry);
+      stat_hash_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count());
+      entry->last_validated_frame = current_frame_;
+      if (fp != entry->content_hash) {
+        needs_upload = true;
+        hash_changed = true;
+      }
     }
   }
 
   if (needs_upload) {
-    if (!UploadTextureData(*entry, external_cmd, external_submission)) {
+    if (use_watch) {
+      // Arm before reading guest memory so no CPU write can slip between upload and watch.
+      ArmEntry(*entry);
+    }
+    const auto upload_t0 = std::chrono::steady_clock::now();
+    const bool upload_ok = UploadTextureData(*entry, external_cmd, external_submission);
+    stat_upload_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - upload_t0)
+                                    .count());
+    ++stat_uploads_;
+    if (!upload_ok) {
       std::lock_guard stats_lock(stats_mutex_);
       ++total_upload_failures_;
       return out;
     }
-    entry->content_hash = ComputeContentFingerprint(*entry);
+    if (!use_watch) {
+      entry->content_hash = ComputeContentFingerprint(*entry);
+    }
     entry->last_validated_frame = current_frame_;
     entry->uploaded = true;
     entry->invalidated = false;

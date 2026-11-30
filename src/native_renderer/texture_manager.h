@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -28,6 +29,8 @@
 #include <rex/ui/vulkan/upload_buffer_pool.h>
 
 REXCVAR_DECLARE(std::string, ssx_native_texture_dump);
+REXCVAR_DECLARE(bool, ssx_native_texture_watch);
+REXCVAR_DECLARE(bool, ssx_native_texture_stats);
 
 namespace ssx::native {
 
@@ -107,7 +110,9 @@ class TextureManager {
 
   bool Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device,
                   rex::ui::vulkan::VulkanSubmissionTracker* submission_tracker);
-  void SetMemory(rex::memory::Memory* memory) { memory_ = memory; }
+  // Registers the physical-memory write-watch callback used to detect CPU writes into cached
+  // textures (unless --ssx_native_texture_watch=false).
+  void SetMemory(rex::memory::Memory* memory);
   void Shutdown();
 
   // Advances the frame counter for per-frame content-hash validation and reclaims
@@ -194,8 +199,13 @@ class TextureManager {
     bool supports_transfer_src = false;
     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     std::unordered_map<uint32_t, VkImageView> views;
-    uint64_t content_hash = 0;
+    uint64_t content_hash = 0;  // Legacy hash validation (--ssx_native_texture_watch=false)
     uint64_t last_validated_frame = 0;
+    // Write-watch validation: guest pages are armed before upload; the entry is dirty if any of
+    // its pages has a write epoch newer than watch_epoch.
+    bool watched = false;
+    uint32_t watch_epoch = 0;
+    uint32_t checked_epoch = 0;  // Global write epoch at the last (clean) dirty scan.
     uint64_t last_usage_submission = 0;
     bool uploaded = false;
     bool invalidated = true;
@@ -238,6 +248,15 @@ class TextureManager {
 
   uint64_t ComputeContentFingerprint(const TextureEntry& entry) const;
 
+  // Write-watch (CPU-write invalidation) helpers.
+  static std::pair<uint32_t, uint32_t> MemoryInvalidationThunk(void* context,
+                                                               uint32_t physical_address_start,
+                                                               uint32_t length, bool exact_range);
+  void OnPhysicalWrite(uint32_t physical_address_start, uint32_t length);
+  void ArmEntry(TextureEntry& entry);
+  bool IsEntryDirty(TextureEntry& entry);
+  void LogPerfStats();
+
   bool EnsureScratchBuffer(VkDeviceSize required_bytes);
   bool EnsureReadbackBuffer(VkDeviceSize required_bytes);
   bool AcquireSourceUploadBuffer(uint64_t submission_index, const void* src_bytes,
@@ -256,6 +275,30 @@ class TextureManager {
   rex::ui::vulkan::VulkanSubmissionTracker* submission_tracker_ = nullptr;
   rex::memory::Memory* memory_ = nullptr;
   bool initialized_ = false;
+
+  static constexpr uint32_t kPhysicalMemBytes = 0x20000000u;
+  static constexpr uint32_t kPhysicalPages = kPhysicalMemBytes >> 12;
+
+  // Write watch: one epoch per 4 KiB physical page, written from guest threads by the
+  // invalidation callback and read on the render thread.
+  void* invalidation_handle_ = nullptr;
+  std::unique_ptr<std::atomic<uint32_t>[]> page_epoch_;
+  std::atomic<uint32_t> write_epoch_{0};
+
+  // Per-second perf counters (render thread only except callback counters).
+  std::atomic<uint64_t> stat_callbacks_{0};
+  std::atomic<uint64_t> stat_callback_pages_{0};
+  mutable uint64_t stat_hash_calls_ = 0;
+  mutable uint64_t stat_hash_bytes_ = 0;
+  uint64_t stat_hash_ns_ = 0;
+  uint64_t stat_dirty_uploads_ = 0;
+  uint32_t stat_dirty_log_budget_ = 60;
+  uint64_t stat_upload_ns_ = 0;
+  uint64_t stat_uploads_ = 0;
+  uint64_t stat_arm_calls_ = 0;
+  uint64_t stat_scans_ = 0;
+  uint64_t stat_frames_ = 0;
+  uint64_t stat_last_log_ns_ = 0;
 
   VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
   std::unique_ptr<rex::ui::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
