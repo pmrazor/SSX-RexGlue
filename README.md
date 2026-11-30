@@ -166,7 +166,7 @@ to the exe.
 | `src/d3d_trace.{h,cpp}` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
 | `src/fps_overlay.h`, `src/frame_stats.h` | ImGui FPS overlay and the guest frame stats it shows (external overlays can't hook the runtime's swap chain) |
 | `src/crash_handler.cpp` | Crash reporting to `ssx_crash.txt` |
-| `tools/` | XEX image dumper and the scripts that build `ssx_datarefs.toml` |
+| `tools/` | XEX image dumper, the scripts that build `ssx_datarefs.toml`, `run_ssx_auto.ps1` (automated keyboard-driven run with screenshots, Windows) and `compare_shots.ps1` (SSIM screenshot comparison of xenos vs native runs) |
 | `docs/native-renderer.md` | Design document for the native renderer |
 | `AGENTS.md` | Onboarding guide for coding agents (layout, build, conventions) |
 | `patches/` | rexglue-sdk fixes (see below) |

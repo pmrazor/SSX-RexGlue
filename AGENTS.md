@@ -37,7 +37,7 @@
 | `src/fps_overlay.h`, `src/frame_stats.h` | ImGui FPS overlay and the guest frame stats it displays |
 | `src/crash_handler.cpp` | Windows crash reporting to `ssx_crash.txt` |
 | `docs/native-renderer.md` | Design document for the native Vulkan D3D9 HLE renderer (architecture, hooks, resources, milestones) |
-| `tools/` | `xexdump/` (XEX image dumper), `find_missing_funcs.py`, `build_datarefs.py`, `check_gotos.py`, scanner outputs (`missing*.txt`, `pruned.txt`) |
+| `tools/` | `run_ssx_auto.ps1` (automated keyboard-driven run with screenshots), `compare_shots.ps1` (screenshot SSIM/diff comparison of two runs), `xexdump/` (XEX image dumper), `find_missing_funcs.py`, `build_datarefs.py`, `check_gotos.py`, scanner outputs (`missing*.txt`, `pruned.txt`) |
 | `patches/rexglue-sdk-ssx-fixes.patch` | SDK fixes, git-format-patch series (14 commits), apply with `git am` |
 | `scripts/` | Launchers: `play_1x_120fps.bat/.sh`, `play_qhd.bat` |
 | `game/` | Extracted game files (copyrighted, gitignored) |
@@ -78,12 +78,25 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--render_target_path_d3d12=rov`, `--gpu_backend=vulkan|d3d12`, `--ssx_show_fps`,
   `--ssx_d3d_trace`, `--ssx_native_draws`, `--ssx_native_draw_log_frames`,
   `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_vs_patch_test`.
+- `tools/compare_shots.ps1 -Reference <xenos shots dir> -Test <native shots dir>` pairs
+  `shot_NNNNs.png` by timestamp (±`-MaxSkew` s), prints SSIM / mean abs diff / R-B-swap hint per
+  pair, writes `report.csv`, diff and side-by-side PNGs to `<Test>\compare`; exit 1 if any SSIM < `-Threshold`.
 - Crash reports go to `ssx_crash.txt` next to the exe. Symbolize offsets with
   `llvm-symbolizer --obj=<exe or dll> --relative-address 0x...`. On Windows the ssx
   Release build emits `ssx.pdb` (`-gline-tables-only -gcodeview` + `/DEBUG` on the `ssx`
   target only; guest code resolves to `sub_XXXXXXXX` via public symbols). The SDK install
   step does not copy PDBs, so `out/install/win-amd64/bin/rexruntime.pdb` can be stale: use
   the one next to the freshly built DLL in `../rexglue-sdk/out/win-amd64/Release/`.
+
+### Automated runs
+
+- `tools/run_ssx_auto.ps1` launches ssx, presses START/A with scan-code keys
+  (`--mnk_mode`), takes client-area PNGs (`shot_NNNNs.png`), closes via WM_CLOSE
+  (kill after 20 s), and reports the exit code and any new `ssx_crash.txt`.
+  Defaults: `-Exe` = repo `out/build/win-amd64-release/ssx.exe`, `-GameRoot` = repo `game`,
+  `-OutDir` = `%TEMP%\ssx_run\<timestamp>`. Use `-ExtraArgs` for extra flags.
+- Example: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Seconds 60 -ExtraArgs "--ssx_renderer=native"`
+- The game window (class `SDL_app`) must be able to take foreground focus; keep the desktop idle while it runs.
 
 ## Conventions
 
