@@ -237,6 +237,10 @@ void NativeRenderer::ExecuteDrawLocked(const DrawRequest& req) {
   ++stats_.draws_total;
   ++stats_.prim_counts[uint32_t(req.prim) & 31u];
   ++frame_draws_;
+  const uint32_t dev = ResolveDeviceAddr(req.base, req.dev);
+  if (req.base && IsPlausibleGuestAddr(dev)) {
+    SyncDirtyFloatConstants(req.base, dev);
+  }
   if (!initialized_ || !draws_supported_ || !REXCVAR_GET(ssx_native_draws) || !req.base ||
       !req.count) {
     return;
@@ -252,7 +256,6 @@ void NativeRenderer::ExecuteDrawLocked(const DrawRequest& req) {
       return;
     }
   }
-  const uint32_t dev = ResolveDeviceAddr(req.base, req.dev);
   if (!IsPlausibleGuestAddr(dev)) {
     return;
   }
@@ -425,6 +428,9 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   };
   StageBindings stage_bindings[2];
   uint32_t used_texture_mask = 0;
+  bool has_ps_tex0 = false;
+  uint32_t ps_tex0_fmt = 99, ps_tex0_w = 0, ps_tex0_h = 0, ps_tex0_fetch_swz = 0,
+           ps_tex0_host_swz = 0;
   StateDecoder::SystemConstantInputs sys_in;
   sys_in.image_view_format_swizzle = props.imageViewFormatSwizzle;
   const TranslatedShader* stages[2] = {&vs, &ps};
@@ -439,6 +445,16 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       sys_in.texture_swizzled_signs[tb.fetch_constant] = texture_util::SwizzleSigns(fetch);
       VkImageView view = VK_NULL_HANDLE;
       TextureHandle h = texture_manager_->ResolveFetchConstant(fetch, cmd, open_submission_);
+      if (log_draw && s == 1 && !has_ps_tex0) {
+        has_ps_tex0 = true;
+        ps_tex0_fmt = uint32_t(fetch.format);
+        ps_tex0_fetch_swz = fetch.swizzle;
+        if (h.is_valid) {
+          ps_tex0_w = h.width;
+          ps_tex0_h = h.height;
+          ps_tex0_host_swz = h.host_swizzle;
+        }
+      }
       if (h.is_valid) {
         bool dim_ok = false;
         switch (tb.dimension) {
@@ -865,16 +881,18 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   if (log_draw) {
     REXLOG_INFO(
         "draw f{} kind={} prim={} count={} host={} vs=0x{:016X} ps=0x{:016X} rt={}x{} fmt={} "
-        "ds={} tex(vs={},ps={}) vp=({},{} {}x{}) sc=({},{} {}x{}) mask=0x{:X} blend={} "
-        "depth={}/{} vfetch_up={}",
+        "ds={} tex(vs={},ps={}) ps_tex0(fmt={},{}x{},fswz=0x{:X},hswz=0x{:X}) vp=({},{} {}x{}) "
+        "sc=({},{} {}x{}) mask=0x{:X} blend={}({}/{}/{} a:{}/{}/{}) depth={}/{} vfetch_up={}",
         frame_index_, int(req.kind), uint32_t(req.prim), req.count, conv.host_index_count,
         vs.ucode_hash, ps.ucode_hash, color_rt ? color_rt->width : 0,
         color_rt ? color_rt->height : 0, color_rt ? color_rt->key.format : 99,
         depth_rt ? 1 : 0, stage_bindings[0].images.size(), stage_bindings[1].images.size(),
+        ps_tex0_fmt, ps_tex0_w, ps_tex0_h, ps_tex0_fetch_swz, ps_tex0_host_swz,
         viewport_info.xy_offset[0], viewport_info.xy_offset[1], viewport_info.xy_extent[0],
         viewport_info.xy_extent[1], scissor_rect.offset.x, scissor_rect.offset.y,
         scissor_rect.extent.width, scissor_rect.extent.height, key.color_write_mask,
-        key.blend_enable, key.depth_test, key.depth_write, up_bytes);
+        key.blend_enable, key.blend[0], key.blend[1], key.blend[2], key.blend[3], key.blend[4],
+        key.blend[5], key.depth_test, key.depth_write, up_bytes);
   }
   return DrawResult::kDone;
 }

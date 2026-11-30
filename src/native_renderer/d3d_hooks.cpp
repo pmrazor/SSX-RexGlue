@@ -69,6 +69,10 @@ inline void StoreGuestU32(uint8_t* base, uint32_t addr, uint32_t value) noexcept
   rex::memory::store_and_swap<uint32_t>(rex::memory::GuestPtr(base, addr), value);
 }
 
+inline void StoreGuestU64(uint8_t* base, uint32_t addr, uint64_t value) noexcept {
+  rex::memory::store_and_swap<uint64_t>(rex::memory::GuestPtr(base, addr), value);
+}
+
 inline uint8_t LoadGuestU8(uint8_t* base, uint32_t addr) noexcept {
   return *rex::memory::GuestPtr<const uint8_t*>(base, addr);
 }
@@ -488,11 +492,17 @@ REX_HOOK_RAW(sub_8232D170) {
   }
   // Keep guest shadow bank at dev+1920 coherent via original (pure memory copy, no ring writes)
   // and mirror into NativeRenderer's host float bank.
+  const uint32_t dev_addr = ctx.r3.u32;
   const uint32_t start_reg = ctx.r4.u32;
   const uint32_t data_ptr = ctx.r5.u32;
   const uint32_t count = ctx.r6.u32;
+  auto& renderer = ssx::native::NativeRenderer::Get();
+  renderer.SyncDirtyFloatConstants(base, dev_addr);
   __imp__sub_8232D170(ctx, base);
-  ssx::native::NativeRenderer::Get().SetVertexShaderConstantF(base, start_reg, data_ptr, count);
+  renderer.SetVertexShaderConstantF(base, start_reg, data_ptr, count);
+  if (IsPlausibleGuestAddr(dev_addr)) {
+    StoreGuestU64(base, dev_addr + 0u, 0ull);
+  }
 }
 
 // SetPixelShaderConstantF (0x8232D248)
@@ -505,11 +515,17 @@ REX_HOOK_RAW(sub_8232D248) {
     __imp__sub_8232D248(ctx, base);
     return;
   }
+  const uint32_t dev_addr = ctx.r3.u32;
   const uint32_t start_reg = ctx.r4.u32;
   const uint32_t data_ptr = ctx.r5.u32;
   const uint32_t count = ctx.r6.u32;
+  auto& renderer = ssx::native::NativeRenderer::Get();
+  renderer.SyncDirtyFloatConstants(base, dev_addr);
   __imp__sub_8232D248(ctx, base);
-  ssx::native::NativeRenderer::Get().SetPixelShaderConstantF(base, start_reg, data_ptr, count);
+  renderer.SetPixelShaderConstantF(base, start_reg, data_ptr, count);
+  if (IsPlausibleGuestAddr(dev_addr)) {
+    StoreGuestU64(base, dev_addr + 8u, 0ull);
+  }
 }
 
 // GpuLoadShaderConstantF (0x8234CA88): r3=pDevice, r4=Stage(0 VS, 1 PS),
@@ -526,12 +542,12 @@ REX_HOOK_RAW(sub_8234CA88) {
   const uint32_t combined = (ctx.r4.u32 << 8) + ctx.r5.u32;
   const uint32_t data_ptr = ctx.r6.u32;
   const uint32_t vec4_count = ctx.r7.u32;
+  auto& renderer = ssx::native::NativeRenderer::Get();
+  renderer.SyncDirtyFloatConstants(base, ctx.r3.u32);
   if (combined < 256u) {
-    ssx::native::NativeRenderer::Get().SetVertexShaderConstantF(base, combined, data_ptr,
-                                                                vec4_count);
+    renderer.SetVertexShaderConstantF(base, combined, data_ptr, vec4_count);
   } else if (combined < 512u) {
-    ssx::native::NativeRenderer::Get().SetPixelShaderConstantF(base, combined - 256u, data_ptr,
-                                                               vec4_count);
+    renderer.SetPixelShaderConstantF(base, combined - 256u, data_ptr, vec4_count);
   }
   ctx.r3.u64 = 0;
 }
@@ -691,6 +707,7 @@ REX_HOOK_RAW(sub_823353E8) {
     REXLOG_WARN("NativeRenderer: DrawIndexedVerticesUP (0x823353E8) called from LR=0x{:08X}",
                 static_cast<uint32_t>(ctx.lr));
   }
+  ssx::native::NativeRenderer::Get().SyncDirtyFloatConstants(base, ctx.r3.u32);
   ClearDirtyStateBitmasks(base, ctx.r3.u32);
   ctx.r3.u64 = 0;
 }

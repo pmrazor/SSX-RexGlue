@@ -73,6 +73,9 @@ class NativeRenderer {
                                 uint32_t vec4_count);
   void SetPixelShaderConstantF(uint8_t* base, uint32_t start_reg, uint32_t ptr,
                                uint32_t vec4_count);
+  // Flushes dirty blocks written by inline D3DDevice_Set*ShaderConstantF macros
+  // (dev + 0 / dev + 8 bitmasks) into vs_float_consts_ / ps_float_consts_.
+  void SyncDirtyFloatConstants(uint8_t* base, uint32_t dev);
 
   // --- M1 part C: draws, clears, resolves -----------------------------------
   // DrawIndexedVertices (0x823358A0): r4 prim, r5 base vertex, r6 start index, r7 index count.
@@ -244,6 +247,8 @@ class NativeRenderer {
   std::mutex const_mutex_;
   std::array<std::array<float, 4>, 256> vs_float_consts_{};
   std::array<std::array<float, 4>, 256> ps_float_consts_{};
+  std::atomic<uint64_t> inline_vs_const_syncs_{0};
+  std::atomic<uint64_t> inline_ps_const_syncs_{0};
 
   // Draw statistics (guarded by gpu_mutex_).
   struct DrawStats {

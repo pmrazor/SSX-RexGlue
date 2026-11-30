@@ -23,8 +23,14 @@
 | `src/ssx_app.h` | `SsxApp` (`rex::ReXApp` subclass); wires `NativeGraphicsSystem` in native mode and creates/destroys the FPS overlay |
 | `src/overrides.cpp` | Guest hooks and the `ssx_*` cvars |
 | `src/native_renderer/native_graphics_system.{h,cpp}` | `IGraphicsSystem` implementation for `--ssx_renderer=native` (VulkanPresenter, GPU MMIO `0x7FC80000`, VBlank thread, no Xenos CP) |
-| `src/native_renderer/native_renderer.{h,cpp}` | Native Vulkan D3D9 HLE renderer (host fence timeline, async resource sync, M0 clear output) |
-| `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, VMA `VkImage` cache, `--ssx_native_texture_dump` PNG readback test) |
+| `src/native_renderer/native_renderer.{h,cpp}` | Native Vulkan D3D9 HLE renderer (lifecycle, host fence timeline, async resource sync, float constant banks, present compute pipeline) |
+| `src/native_renderer/native_renderer_draw.cpp` | Native draw (`DrawIndexed`, `DrawAuto`, `DrawUP`), `ClearF`, and `Resolve` command recording via dynamic rendering |
+| `src/native_renderer/state_decoder.{h,cpp}` | `D3DDevice` big-endian shadow-register decoder into `RegisterFile`, host RT format mapping, and `SystemConstants` builder |
+| `src/native_renderer/buffer_manager.{h,cpp}` | Per-submission ring buffer (`BufferManager`) for vertex streams, converted/expanded index buffers, and constant UBOs |
+| `src/native_renderer/render_target_manager.{h,cpp}` | Host color and depth/stencil EDRAM render target image cache (`RenderTargetManager`) |
+| `src/native_renderer/pipeline_cache.{h,cpp}` | Descriptor set/pipeline layouts, SPIR-V `VkShaderModule`, `VkSampler`, and graphics `VkPipeline` cache |
+| `src/native_renderer/vk_extra_functions.h` | Extra device-level Vulkan functions (`vkCmdCopyImage`, `vkCmdBlitImage`, `vkCmdResolveImage`, `vkCmdClearDepthStencilImage`) |
+| `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, image cache, color resolve copies, `--ssx_native_texture_dump` PNG readback test) |
 | `src/native_renderer/shader_manager.{h,cpp}` | Guest VS/PS/VDecl registry, host XDK vfetch/interpolator patcher, `SpirvShaderTranslator` SPIR-V cache, `--ssx_native_shader_test` & `--ssx_native_vs_patch_test` |
 | `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native`, `--ssx_native_vs_patch_test`, and `--ssx_d3d_trace` |
 | `src/d3d_trace.h`, `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
@@ -70,7 +76,8 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   0 = uncapped), `--ssx_present_interval` (guest vblanks per flip),
   `--video_mode_refresh_rate` (240 → 120 fps), `--resolution_scale=2`,
   `--render_target_path_d3d12=rov`, `--gpu_backend=vulkan|d3d12`, `--ssx_show_fps`,
-  `--ssx_d3d_trace`, `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_vs_patch_test`.
+  `--ssx_d3d_trace`, `--ssx_native_draws`, `--ssx_native_draw_log_frames`,
+  `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_vs_patch_test`.
 - Crash reports go to `ssx_crash.txt` next to the exe. Symbolize offsets with
   `llvm-symbolizer --obj=<exe or dll> --relative-address 0x...`. On Windows the ssx
   Release build emits `ssx.pdb` (`-gline-tables-only -gcodeview` + `/DEBUG` on the `ssx`
@@ -143,6 +150,7 @@ Hand-fixed boundaries go to `ssx_functions.toml`. Re-run codegen afterwards.
 - Windows D3D12 and Vulkan work (D3D12 holds 120 fps at 1x).
 - macOS (Vulkan via MoltenVK) runs, but performance is limited by Xenos emulation.
 - A native Vulkan D3D9 HLE renderer (hooking guest D3D calls instead of emulating
-  the GPU) is designed in `docs/native-renderer.md`; milestone M0 (`--ssx_renderer=native`:
-  `NativeGraphicsSystem`, `VulkanPresenter` clear output, host fence timeline, and VBlank pacing
-  with no `rexgpu-xenos` loaded) is implemented.
+  the GPU) is designed in `docs/native-renderer.md`; milestone M1c (`--ssx_renderer=native`:
+  `NativeGraphicsSystem`, `NativeRenderer` draw/clear/color-resolve dynamic rendering, host
+  fence timeline, VBlank pacing, and `VulkanPresenter` output with no `rexgpu-xenos` loaded)
+  is implemented.

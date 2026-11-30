@@ -977,6 +977,51 @@ void NativeRenderer::SetPixelShaderConstantF(uint8_t* base, uint32_t start_reg, 
   }
 }
 
+void NativeRenderer::SyncDirtyFloatConstants(uint8_t* base, uint32_t dev) {
+  dev = ResolveDeviceAddr(base, dev);
+  if (!base || !IsPlausibleGuestAddr(dev)) {
+    return;
+  }
+  const uint64_t vs_dirty = rex::memory::load_and_swap<uint64_t>(
+      rex::memory::GuestPtr<const void*>(base, dev + dev_offsets::kVsFloatDirtyMask));
+  const uint64_t ps_dirty = rex::memory::load_and_swap<uint64_t>(
+      rex::memory::GuestPtr<const void*>(base, dev + dev_offsets::kPsFloatDirtyMask));
+  if ((vs_dirty | ps_dirty) == 0ull) {
+    return;
+  }
+
+  auto sync_bank = [&](uint64_t mask, uint32_t mask_offset, uint32_t bank_offset,
+                       std::array<std::array<float, 4>, 256>& dst,
+                       std::atomic<uint64_t>& counter) {
+    if (mask == 0ull) {
+      return;
+    }
+    uint64_t remaining = mask;
+    while (remaining != 0ull) {
+      // sub_8233E980 uses cntlzd: MSB (block 0) corresponds to c0..c3.
+      const uint32_t block = static_cast<uint32_t>(std::countl_zero(remaining));
+      remaining &= ~(0x8000000000000000ull >> block);
+      const uint32_t base_reg = block * 4u;
+      const auto* src = rex::memory::GuestPtr<const uint32_t*>(
+          base, dev + bank_offset + base_reg * 16u);
+      for (uint32_t i = 0; i < 4u; ++i) {
+        for (uint32_t c = 0; c < 4u; ++c) {
+          const uint32_t bits = rex::memory::load_and_swap<uint32_t>(&src[i * 4u + c]);
+          dst[base_reg + i][c] = std::bit_cast<float>(bits);
+        }
+      }
+      counter.fetch_add(1, std::memory_order_relaxed);
+    }
+    rex::memory::store_and_swap<uint64_t>(rex::memory::GuestPtr(base, dev + mask_offset), 0ull);
+  };
+
+  std::lock_guard lock(const_mutex_);
+  sync_bank(vs_dirty, dev_offsets::kVsFloatDirtyMask, dev_offsets::kVsFloatConstants,
+            vs_float_consts_, inline_vs_const_syncs_);
+  sync_bank(ps_dirty, dev_offsets::kPsFloatDirtyMask, dev_offsets::kPsFloatConstants,
+            ps_float_consts_, inline_ps_const_syncs_);
+}
+
 void NativeRenderer::NotifyGuestBufferWrite() noexcept {
   if (buffer_manager_) {
     buffer_manager_->NotifyGuestBufferWrite();
@@ -1252,11 +1297,13 @@ void NativeRenderer::LogSummary() const {
     REXLOG_INFO(
         "NativeRenderer draw summary: draws={} ok={} no_shader={} no_raster={} "
         "unsupported_prim={} failed={} out_of_space={} clears={} resolves={} (failed={}) "
-        "submissions={} present_fb={} present_fallback={}",
+        "submissions={} present_fb={} present_fallback={} inline_const_syncs(vs={}, ps={})",
         stats_.draws_total, stats_.draws_done, stats_.draws_no_shader,
         stats_.draws_no_rasterization, stats_.draws_unsupported_prim, stats_.draws_failed,
         stats_.draws_out_of_space, stats_.clears, stats_.resolves, stats_.resolves_failed,
-        stats_.submissions, stats_.presents_frontbuffer, stats_.presents_fallback);
+        stats_.submissions, stats_.presents_frontbuffer, stats_.presents_fallback,
+        inline_vs_const_syncs_.load(std::memory_order_relaxed),
+        inline_ps_const_syncs_.load(std::memory_order_relaxed));
     for (size_t i = 0; i < stats_.prim_counts.size(); ++i) {
       if (stats_.prim_counts[i]) {
         REXLOG_INFO("  prim type {}: {} draws", i, stats_.prim_counts[i]);

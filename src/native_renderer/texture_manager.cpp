@@ -20,6 +20,7 @@
 #include <rex/math.h>
 #include <rex/memory/utils.h>
 #include <rex/ui/vulkan/util.h>
+#include <xxh3.h>
 
 REXCVAR_DEFINE_STRING(
     ssx_native_texture_dump, "", "SSX",
@@ -115,12 +116,20 @@ uint32_t GuestToHostSwizzle(uint32_t guest_swizzle, uint32_t host_format_swizzle
   return host_swizzle;
 }
 
-uint64_t HashSpanFnv1a(const uint8_t* ptr, size_t bytes, uint64_t seed) noexcept {
-  constexpr uint64_t kPrime = 1099511628211ull;
+uint64_t HashExtent(const uint8_t* ptr, uint32_t size, bool tiled, uint32_t full_limit,
+                    uint64_t seed) noexcept {
+  if (!tiled || size <= full_limit) {
+    return uint64_t(XXH3_64bits_withSeed(ptr, size, seed));
+  }
+  // For large tiled textures, sample 256 B per 4 KiB page plus the tail so CPU
+  // updates in interior pages (e.g. dynamic font/UI atlases) are detected.
   uint64_t h = seed;
-  for (size_t i = 0; i < bytes; ++i) {
-    h ^= ptr[i];
-    h *= kPrime;
+  for (uint32_t off = 0; off < size; off += 4096u) {
+    const uint32_t chunk = std::min<uint32_t>(256u, size - off);
+    h = uint64_t(XXH3_64bits_withSeed(ptr + off, chunk, h));
+  }
+  if (size > 256u) {
+    h = uint64_t(XXH3_64bits_withSeed(ptr + (size - 256u), 256u, h));
   }
   return h;
 }
@@ -1582,31 +1591,32 @@ uint64_t TextureManager::ComputeContentFingerprint(const TextureEntry& entry) co
   if (!memory_) {
     return 0;
   }
+  constexpr uint32_t kPhysicalMemBytes = 0x20000000u;
   uint64_t h = 14695981039346656037ull;
-  const uint32_t base_size = entry.guest_layout.base.level_data_extent_bytes;
-  if (entry.key.base_page != 0u && base_size > 0u) {
-    const uint8_t* ptr = memory_->TranslatePhysical<const uint8_t*>(entry.key.base_page << 12);
+  const bool tiled = entry.key.tiled != 0;
+  const uint32_t base_phys = entry.key.base_page << 12;
+  const uint32_t base_size =
+      entry.key.base_page != 0u && base_phys < kPhysicalMemBytes
+          ? std::min(entry.guest_layout.base.level_data_extent_bytes,
+                     kPhysicalMemBytes - base_phys)
+          : 0u;
+  if (base_size > 0u) {
+    const uint8_t* ptr = memory_->TranslatePhysical<const uint8_t*>(base_phys);
     if (ptr) {
       h ^= uint64_t(base_size) * 0x9E3779B97F4A7C15ull;
-      if (base_size <= 512u) {
-        h = HashSpanFnv1a(ptr, base_size, h);
-      } else {
-        h = HashSpanFnv1a(ptr, 256u, h);
-        h = HashSpanFnv1a(ptr + (base_size - 256u), 256u, h);
-      }
+      h = HashExtent(ptr, base_size, tiled, 2u * 1024u * 1024u, h);
     }
   }
-  const uint32_t mips_size = entry.guest_layout.mips_total_extent_bytes;
-  if (entry.key.mip_page != 0u && mips_size > 0u) {
-    const uint8_t* mptr = memory_->TranslatePhysical<const uint8_t*>(entry.key.mip_page << 12);
+  const uint32_t mip_phys = entry.key.mip_page << 12;
+  const uint32_t mips_size =
+      entry.key.mip_page != 0u && mip_phys < kPhysicalMemBytes
+          ? std::min(entry.guest_layout.mips_total_extent_bytes, kPhysicalMemBytes - mip_phys)
+          : 0u;
+  if (mips_size > 0u) {
+    const uint8_t* mptr = memory_->TranslatePhysical<const uint8_t*>(mip_phys);
     if (mptr) {
       h ^= uint64_t(mips_size) * 0xBF58476D1CE4E5B9ull;
-      if (mips_size <= 128u) {
-        h = HashSpanFnv1a(mptr, mips_size, h);
-      } else {
-        h = HashSpanFnv1a(mptr, 64u, h);
-        h = HashSpanFnv1a(mptr + (mips_size - 64u), 64u, h);
-      }
+      h = HashExtent(mptr, mips_size, tiled, 1u * 1024u * 1024u, h);
     }
   }
   return h;

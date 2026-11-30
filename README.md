@@ -89,7 +89,8 @@ An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it)
 
 | Option | Effect |
 |---|---|
-| `--ssx_renderer=xenos\|native` | Renderer backend: `xenos` (default GPU emulation plugin) or `native` (experimental Vulkan D3D9 HLE renderer, M0) |
+| `--ssx_renderer=xenos\|native` | Renderer backend: `xenos` (default GPU emulation plugin) or `native` (experimental Vulkan D3D9 HLE renderer, M1) |
+| `--ssx_native_draws=false` | In `--ssx_renderer=native` mode, skip recording guest draws and clears (M0 clear-only fallback) |
 | `--ssx_render_fps=N` | Game render loop rate (game default 60, `0` = uncapped) |
 | `--ssx_present_interval=N` | Guest vblanks per flip (game default 2) |
 | `--video_mode_refresh_rate=N` | Guest refresh rate; frames ≤ rate / interval (240 → 120 fps) |
@@ -102,6 +103,8 @@ An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it)
 Diagnostics (off by default): `--ssx_d3d_trace` (traces guest D3D9 API calls,
 histograms, shader blob counts, and dead-path checks, overwriting
 `ssx_d3d_trace.txt` next to the exe every 10 s and at exit),
+`--ssx_native_draw_log_frames=N` (with `--ssx_renderer=native`, logs every draw,
+clear, and resolve for the first `N` frames containing draws),
 `--ssx_native_shader_test` (with `--ssx_renderer=native`, translates each
 distinct VS/PS microcode program via `SpirvShaderTranslator` and logs OK/failed
 counts at shutdown and in `ssx_d3d_trace.txt`; malformed microcode is skipped, counted and

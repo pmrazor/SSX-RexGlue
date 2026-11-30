@@ -24,7 +24,11 @@ namespace ssx::native {
 // D3DDevice byte offsets (verified against sub_823349A0 / sub_823358A0 /
 // sub_82334860 register block flushes).
 namespace dev_offsets {
+constexpr uint32_t kVsFloatDirtyMask = 0;       // uint64_t, 1 bit per 4 vec4s (MSB = c0..c3)
+constexpr uint32_t kPsFloatDirtyMask = 8;       // uint64_t, 1 bit per 4 vec4s (MSB = c0..c3)
 constexpr uint32_t kFetchConstants = 1152;      // 0x4800, 192 dwords
+constexpr uint32_t kVsFloatConstants = 1920;    // 0x4000, 256 x vec4 (4096 B)
+constexpr uint32_t kPsFloatConstants = 6016;    // 0x4400, 256 x vec4 (4096 B)
 constexpr uint32_t kBoolLoopConstants = 10112;  // 0x4900, 40 dwords
 constexpr uint32_t kUserClipPlanes = 10272;     // 0x2388, 24 dwords
 constexpr uint32_t kBlock2000 = 10368;          // 0x2000..0x200F, then 0x2080..0x2082
