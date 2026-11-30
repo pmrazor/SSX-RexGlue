@@ -7,23 +7,53 @@ statically recompiling the game's PowerPC code to C++ with
 [rexglue-sdk](https://github.com/rexglue/rexglue-sdk) v0.10.0. Graphics, audio
 and the kernel still go through rexglue's runtime (derived from Xenia).
 
-> setup, hand-written hooks, tools and SDK fixes. You need your own copy of the
+> This repository contains only the project setup, hand-written hooks, tools and SDK fixes. You need your own copy of the
 > game; the recompiled C++ (`generated/`) is produced locally from your
 > `default.xex` and must not be redistributed.
 
 ## Status
 
-- Boots, plays races, saves progress (tested on Windows 11, RTX 4070).
-- 120 fps at 1x internal resolution (the game is locked to 30/60 fps on console).
-- 2x internal resolution (2560x1440) with the ROV render path: about 70–90 fps in
-  races, 120 fps in menus.
-- Known issues: occasional UI texture glitches at 2x; online features (RiderNet)
-  are gone with EA's servers.
-- Linux and macOS: untested. rexglue supports both through its Vulkan backend
-  (MoltenVK on macOS). On Windows the Vulkan backend (`--gpu_backend=vulkan`)
-  renders menus and races correctly at 1x, at about 95–115 fps in races on an
-  RTX 4070 (D3D12 holds 120). The 2x resolution fixes below are D3D12-only, so
-  use 1x there.
+There are two renderer paths. The first is playable today; the second is in
+development.
+
+### 1. Playable today: Xenos GPU emulation (default, `--ssx_renderer=xenos`)
+
+The game runs through rexglue's Xenia-derived GPU emulation (the "xenos" GPU
+plugin, `rexgpu-xenos`) on a D3D12 or Vulkan backend.
+
+| Platform | State |
+|---|---|
+| Windows (D3D12) | Boots, plays races, saves progress (tested on Windows 11, RTX 4070). 120 fps at 1x internal resolution (the game is locked to 30/60 fps on console). 2x (2560x1440, QHD) with the ROV render path: about 70-90 fps in races, 120 fps in menus. |
+| Windows (Vulkan, `--gpu_backend=vulkan`) | Menus and races render correctly at 1x, about 95-115 fps in races on an RTX 4070. The 2x resolution fixes are D3D12-only, so use 1x. |
+| macOS (Vulkan via MoltenVK) | Runs, but slow: the cost of emulating the Xenos GPU (EDRAM / render-target emulation) dominates. |
+| Linux | Untested (rexglue supports it through Vulkan). |
+
+Known issues: occasional UI texture glitches at 2x; online features (RiderNet)
+are gone with EA's servers.
+
+### 2. In progress: native renderer (`--ssx_renderer=native`, Vulkan)
+
+Instead of emulating the Xenos GPU, the game's statically linked D3D9 calls are
+hooked and rendered directly with Vulkan. The goal is much better performance
+(especially on macOS) and clean higher resolutions. Design:
+[`docs/native-renderer.md`](docs/native-renderer.md).
+
+| Milestone | State |
+|---|---|
+| M0 infrastructure (mode switch, `NativeGraphicsSystem`, present path, fence timeline) | Done |
+| M1 UI: intro videos, menus, Scaleform UI and text render natively at 120 fps on Windows | Done |
+| M2 3D scenes in menus | Next |
+| M3 races (post-processing, resolves, snow-trail volume) | Not started |
+| M4 performance, resolution scaling and macOS validation | Not started |
+
+**Races are not drawn yet in native mode, and native mode is untested on macOS.**
+It is for development only; the `xenos` path remains the default.
+
+Why it is feasible: the game uses a clean, statically linked `d3d9` layer, and
+runtime traces (`--ssx_d3d_trace`) showed no command buffers or memexport.
+Shaders are translated with the SDK's `SpirvShaderTranslator` (extracted into a
+static library by our SDK patch), and the vertex-fetch patching is
+re-implemented on the host and verified byte-for-byte against the game.
 
 ## Requirements
 
@@ -81,7 +111,7 @@ extracted game folder next to it as `game`:
 |---|---|---|---|
 | `play_1x_120fps.bat` | 1280x720 | RTV | Stable 120 fps, lowest GPU load and input lag |
 | `play_qhd.bat` | 2560x1440 | ROV | Sharper, ~70–90 fps in races |
-| `play_1x_120fps.sh` | 1280x720 | Vulkan | Linux / macOS (untested) |
+| `play_1x_120fps.sh` | 1280x720 | Vulkan | Linux / macOS (macOS runs but is slow; Linux untested) |
 
 An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it).
 
@@ -130,12 +160,15 @@ to the exe.
 | `ssx_manifest.toml` | rexglue project manifest |
 | `ssx_functions.toml` | Hand-fixed function boundaries |
 | `ssx_datarefs.toml` | Function entry points found from data and `lis`/`addi` references |
-| `src/overrides.cpp` | Guest hooks: `mfvscr` stub, frame-rate unlock (render loop interval, present interval), FPS counter |
-| `src/native_renderer/` | Experimental Vulkan D3D9 HLE renderer (`--ssx_renderer=native`) and consolidated D3D9 hooks |
-| `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
-| `src/fps_overlay.h` | ImGui FPS overlay (external overlays can't hook the runtime's swap chain) |
+| `src/main.cpp`, `src/ssx_app.h` | Entry point and `SsxApp` (wires the native graphics system, FPS overlay) |
+| `src/overrides.cpp` | Guest hooks: `mfvscr` stub, frame-rate unlock (render loop interval, present interval), FPS counter, `ssx_*` cvars |
+| `src/native_renderer/` | Experimental Vulkan D3D9 HLE renderer (`--ssx_renderer=native`): graphics system, draw path, state decoder, buffer/render-target/texture/shader managers, pipeline cache and consolidated D3D9 hooks |
+| `src/d3d_trace.{h,cpp}` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
+| `src/fps_overlay.h`, `src/frame_stats.h` | ImGui FPS overlay and the guest frame stats it shows (external overlays can't hook the runtime's swap chain) |
 | `src/crash_handler.cpp` | Crash reporting to `ssx_crash.txt` |
 | `tools/` | XEX image dumper and the scripts that build `ssx_datarefs.toml` |
+| `docs/native-renderer.md` | Design document for the native renderer |
+| `AGENTS.md` | Onboarding guide for coding agents (layout, build, conventions) |
 | `patches/` | rexglue-sdk fixes (see below) |
 | `scripts/` | Launchers |
 
@@ -159,9 +192,9 @@ to the exe.
   only be zero (`--vulkan_skip_zero_stencil_transfers`)
 - Partial reloads of GPU-written slices of 2D array and tiled 3D textures (SSX's
   snow trail volume was fully reloaded many times per frame)
-- Standalone `rexshader` static library (`rex::shader`) exporting Xenos
-  shader/ucode/draw translation (`SpirvShaderTranslator`) and Vulkan SPIR-V /
-  texture format helpers for native renderer consumers
+- Shader translation built as a standalone `rexshader` static library
+  (`rex::shader`): Xenos shader/ucode/draw translation (`SpirvShaderTranslator`)
+  and Vulkan SPIR-V / texture format helpers, linked by the native renderer
 - Optional diagnostics listed above
 
 ### Regenerating `ssx_datarefs.toml`
@@ -179,9 +212,25 @@ SSX(2012, Xbox 360)를 rexglue-sdk로 정적 리컴파일한 Windows 네이티�
 **게임 파일과 리컴파일된 코드는 포함되어 있지 않습니다.** 직접 소유한 게임에서
 `default.xex`와 데이터 파일을 추출해 `game/` 폴더에 넣고 빌드해야 합니다.
 
+**현황 (렌더러 두 가지 경로)**
+
+1. **지금 플레이 가능 (호환 경로, 기본값):** rexglue의 Xenia 기반 GPU 에뮬레이션
+   ("xenos" GPU 플러그인, D3D12 또는 Vulkan)으로 실행합니다. Windows에서 부팅, 레이스
+   플레이, 저장이 되며 1x에서 120fps, 2x(QHD, ROV)에서 레이스 약 70~90fps입니다.
+   macOS(MoltenVK)에서도 실행되지만 Xenos GPU 에뮬레이션(EDRAM/렌더 타깃) 비용 때문에
+   느립니다. 알려진 문제: 2x에서 간헐적인 UI 텍스처 깨짐, RiderNet(온라인) 사용 불가.
+2. **개발 중: 네이티브 렌더러 (`--ssx_renderer=native`, Vulkan):** Xenos GPU를
+   에뮬레이션하는 대신 게임에 정적 링크된 D3D9 호출을 후킹해 Vulkan으로 직접
+   렌더링합니다. 특히 macOS 성능과 고해상도 개선이 목표입니다. 설계는
+   `docs/native-renderer.md`를 참고하세요. M0(기반)과 M1(UI: 인트로 영상, 메뉴,
+   Scaleform UI, 텍스트를 Windows에서 120fps로 네이티브 렌더링)은 완료,
+   M2(메뉴의 3D 장면)가 다음 단계이고 M3(레이스), M4(성능/해상도 스케일링/macOS
+   검증)는 아직 시작하지 않았습니다. **네이티브 모드에서는 아직 레이스가 그려지지
+   않고 macOS에서도 검증되지 않았으므로 개발용입니다.** 기본값은 xenos 경로입니다.
+
 - `play_1x_120fps.bat`: 기본 해상도, 120fps 안정
 - `play_qhd.bat`: 2배 해상도(QHD), 레이스 약 70~90fps
-- `play_1x_120fps.sh`: Linux/macOS용 (Vulkan, 테스트 안 됨)
+- `play_1x_120fps.sh`: Linux/macOS용 (Vulkan)
 
 ## License
 
