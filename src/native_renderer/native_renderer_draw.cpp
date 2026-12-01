@@ -931,7 +931,7 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
   // Rectangle: explicit or the whole surface, clipped to the viewport and the
   // scissor (matches sub_82334860 / sub_82334120).
   RenderTarget* size_rt = color_rt ? color_rt : depth_rt;
-  int32_t x1 = 0, y1 = 0, x2 = int32_t(size_rt->width), y2 = int32_t(size_rt->height);
+  int32_t x1 = 0, y1 = 0, x2 = int32_t(size_rt->guest_width), y2 = int32_t(size_rt->guest_height);
   if (IsPlausibleGuestAddr(rect_addr)) {
     x1 = int32_t(LoadGuestU32(base, rect_addr + 0));
     y1 = int32_t(LoadGuestU32(base, rect_addr + 4));
@@ -955,11 +955,14 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
   if (!BeginRenderingLocked(color_rt, depth_rt)) {
     return;
   }
-  x1 = std::max(x1, 0);
-  y1 = std::max(y1, 0);
-  x2 = std::min(x2, int32_t(render_area_.extent.width));
-  y2 = std::min(y2, int32_t(render_area_.extent.height));
-  if (x2 <= x1 || y2 <= y1) {
+  const HostRect2D host_clear = ScaleGuestRectToRenderTarget(*size_rt, x1, y1, x2, y2);
+  const int32_t hx1 = std::min(host_clear.x, int32_t(render_area_.extent.width));
+  const int32_t hy1 = std::min(host_clear.y, int32_t(render_area_.extent.height));
+  const int32_t hx2 =
+      std::min(host_clear.x + int32_t(host_clear.width), int32_t(render_area_.extent.width));
+  const int32_t hy2 =
+      std::min(host_clear.y + int32_t(host_clear.height), int32_t(render_area_.extent.height));
+  if (hx2 <= hx1 || hy2 <= hy1) {
     return;
   }
 
@@ -983,15 +986,15 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
     a.clearValue.depthStencil.stencil = stencil & 0xFFu;
   }
   VkClearRect clear_rect{};
-  clear_rect.rect.offset = {x1, y1};
-  clear_rect.rect.extent = {uint32_t(x2 - x1), uint32_t(y2 - y1)};
+  clear_rect.rect.offset = {hx1, hy1};
+  clear_rect.rect.extent = {uint32_t(hx2 - hx1), uint32_t(hy2 - hy1)};
   clear_rect.baseArrayLayer = 0;
   clear_rect.layerCount = 1;
   vulkan_device_->functions().vkCmdClearAttachments(slots_[current_slot_].cmd, attachment_count,
                                                     attachments, 1, &clear_rect);
   if (ShouldLogDrawsLocked()) {
     REXLOG_INFO("clear f{} flags=0x{:X} rect=({},{})-({},{}) color=({:.3f},{:.3f},{:.3f},{:.3f}) z={}",
-                frame_index_, flags, x1, y1, x2, y2,
+                frame_index_, flags, hx1, hy1, hx2, hy2,
                 clear_color ? attachments[0].clearValue.color.float32[0] : 0.0f,
                 clear_color ? attachments[0].clearValue.color.float32[1] : 0.0f,
                 clear_color ? attachments[0].clearValue.color.float32[2] : 0.0f,
@@ -1014,34 +1017,78 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
   if (!has_dest && !clear_color && !clear_ds) {
     return;
   }
+  const bool is_depth = (flags & 0x4u) != 0;
+  auto record_resolve_fail = [&](TextureManager::ResolveFailureReason reason,
+                                 const RenderTarget* src_rt) {
+    ++stats_.resolves_failed;
+    if (!texture_manager_) {
+      return;
+    }
+    TextureManager::ResolveFailureKey fkey{};
+    fkey.reason = uint32_t(reason);
+    fkey.src_is_depth = is_depth ? 1u : 0u;
+    if (src_rt) {
+      fkey.src_multisampled = (src_rt->samples != VK_SAMPLE_COUNT_1_BIT) ? 1u : 0u;
+      fkey.src_vk_format = uint32_t(src_rt->format);
+      fkey.src_width = src_rt->guest_width;
+      fkey.src_height = src_rt->guest_height;
+    }
+    if (has_dest) {
+      const xenos::xe_gpu_texture_fetch_t fetch =
+          TextureManager::ReadFetchConstantFromD3DTexture(base, dest_texture);
+      fkey.dst_guest_format = uint32_t(rex::graphics::GetBaseFormat(fetch.format));
+      if (fetch.dimension == xenos::DataDimension::k1D) {
+        fkey.dst_width = fetch.size_1d.width + 1u;
+        fkey.dst_height = 1u;
+      } else if (fetch.dimension == xenos::DataDimension::k3D) {
+        fkey.dst_width = fetch.size_3d.width + 1u;
+        fkey.dst_height = fetch.size_3d.height + 1u;
+      } else {
+        fkey.dst_width = fetch.size_2d.width + 1u;
+        fkey.dst_height = fetch.size_2d.height + 1u;
+      }
+      fkey.level = level;
+    }
+    texture_manager_->RecordResolveFailure(fkey);
+  };
+
   dev = ResolveDeviceAddr(base, dev);
   if (!IsPlausibleGuestAddr(dev)) {
+    if (has_dest) {
+      record_resolve_fail(TextureManager::ResolveFailureReason::kMissingSourceRt, nullptr);
+    }
     return;
   }
   state_decoder_->Load(base, dev);
   if (!BeginCommandsLocked()) {
+    if (has_dest) {
+      record_resolve_fail(TextureManager::ResolveFailureReason::kCommandBufferFailure, nullptr);
+    }
     return;
   }
   RenderTarget* color_rt = nullptr;
   RenderTarget* depth_rt = nullptr;
   GetBoundRenderTargetsLocked(base, dev, color_rt, depth_rt);
-  const bool is_depth = (flags & 0x4u) != 0;
-  if (!is_depth && (flags & 0x3u) != 0 &&
+  const bool unsupported_color_rt = !is_depth && (flags & 0x3u) != 0;
+  if (unsupported_color_rt &&
       warned_keys_.insert(0x410000000ull | (flags & 0x3u)).second) {
     REXLOG_WARN("NativeRenderer: Resolve requested color RT {} (M1 supports RT0 only)",
                 flags & 0x3u);
   }
-  RenderTarget* src = is_depth ? depth_rt : color_rt;
+  RenderTarget* src = unsupported_color_rt ? nullptr : (is_depth ? depth_rt : color_rt);
   RenderTarget* size_rt = src ? src : (color_rt ? color_rt : depth_rt);
   if (!size_rt) {
     if (has_dest) {
-      ++stats_.resolves_failed;
+      record_resolve_fail(unsupported_color_rt
+                              ? TextureManager::ResolveFailureReason::kUnsupportedColorRtIndex
+                              : TextureManager::ResolveFailureReason::kMissingSourceRt,
+                          nullptr);
     }
     return;
   }
 
   int32_t raw_x1 = 0, raw_y1 = 0;
-  int32_t raw_x2 = int32_t(size_rt->width), raw_y2 = int32_t(size_rt->height);
+  int32_t raw_x2 = int32_t(size_rt->guest_width), raw_y2 = int32_t(size_rt->guest_height);
   if (IsPlausibleGuestAddr(src_rect_addr)) {
     raw_x1 = int32_t(LoadGuestU32(base, src_rect_addr + 0));
     raw_y1 = int32_t(LoadGuestU32(base, src_rect_addr + 4));
@@ -1051,27 +1098,47 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
 
   if (has_dest) {
     if (!src) {
-      ++stats_.resolves_failed;
+      record_resolve_fail(unsupported_color_rt
+                              ? TextureManager::ResolveFailureReason::kUnsupportedColorRtIndex
+                              : TextureManager::ResolveFailureReason::kMissingSourceRt,
+                          nullptr);
     } else {
-      const int32_t x1 = std::clamp(raw_x1, 0, int32_t(src->width));
-      const int32_t y1 = std::clamp(raw_y1, 0, int32_t(src->height));
-      const int32_t x2 = std::clamp(raw_x2, x1, int32_t(src->width));
-      const int32_t y2 = std::clamp(raw_y2, y1, int32_t(src->height));
+      const int32_t gx1 = std::clamp(raw_x1, 0, int32_t(src->guest_width));
+      const int32_t gy1 = std::clamp(raw_y1, 0, int32_t(src->guest_height));
+      const int32_t gx2 = std::clamp(raw_x2, gx1, int32_t(src->guest_width));
+      const int32_t gy2 = std::clamp(raw_y2, gy1, int32_t(src->guest_height));
       int32_t dx = 0, dy = 0;
       if (IsPlausibleGuestAddr(dest_point_addr)) {
         dx = int32_t(LoadGuestU32(base, dest_point_addr + 0));
         dy = int32_t(LoadGuestU32(base, dest_point_addr + 4));
       }
-      if (x2 > x1 && y2 > y1) {
+      if (gx2 <= gx1 || gy2 <= gy1) {
+        record_resolve_fail(TextureManager::ResolveFailureReason::kSourceRectOutOfBounds, src);
+      } else {
         const xenos::xe_gpu_texture_fetch_t fetch =
             TextureManager::ReadFetchConstantFromD3DTexture(base, dest_texture);
         EndRenderingLocked();
         VkCommandBuffer cmd = slots_[current_slot_].cmd;
         render_target_manager_->TransitionToTransferSrc(*src, cmd);
-        const bool ok = texture_manager_->RecordResolveCopy(
-            fetch, level, slice, src->image, src->format, src->aspect,
-            src->samples != VK_SAMPLE_COUNT_1_BIT, x1, y1, uint32_t(x2 - x1), uint32_t(y2 - y1),
-            dx, dy, cmd, open_submission_);
+        TextureManager::ResolveCopyRequest req{};
+        req.fetch = fetch;
+        req.level = level;
+        req.slice = slice;
+        req.src_image = src->image;
+        req.src_format = src->format;
+        req.src_aspect = src->aspect;
+        req.src_multisampled = src->samples != VK_SAMPLE_COUNT_1_BIT;
+        req.src_guest_width = src->guest_width;
+        req.src_guest_height = src->guest_height;
+        req.src_scale = {src->scale_x, src->scale_y};
+        req.guest_src_x = gx1;
+        req.guest_src_y = gy1;
+        req.guest_width = uint32_t(gx2 - gx1);
+        req.guest_height = uint32_t(gy2 - gy1);
+        req.guest_dst_x = dx;
+        req.guest_dst_y = dy;
+        const bool ok = texture_manager_->RecordResolveCopy(req, cmd, open_submission_);
+        render_target_manager_->TransitionToAttachment(*src, cmd);
         if (!ok) {
           ++stats_.resolves_failed;
         }
@@ -1080,8 +1147,8 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
           REXLOG_INFO(
               "resolve f{} flags=0x{:X} src={} {}x{} rect=({},{})-({},{}) dest=0x{:08X} {}x{} "
               "fmt={} level={} slice={} -> {}",
-              frame_index_, flags, is_depth ? "DS" : "RT", src->width, src->height, x1, y1, x2, y2,
-              dest_texture, fetch.size_2d.width + 1, fetch.size_2d.height + 1,
+              frame_index_, flags, is_depth ? "DS" : "RT", src->guest_width, src->guest_height,
+              gx1, gy1, gx2, gy2, dest_texture, fetch.size_2d.width + 1, fetch.size_2d.height + 1,
               uint32_t(fetch.format), level, slice, ok ? "ok" : "FAILED");
         }
       }
@@ -1094,10 +1161,15 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
   const bool do_clear_ds = clear_ds && (depth_rt != nullptr);
   if (do_clear_color || do_clear_ds) {
     if (BeginRenderingLocked(color_rt, depth_rt)) {
-      const int32_t cx1 = std::clamp(raw_x1, 0, int32_t(render_area_.extent.width));
-      const int32_t cy1 = std::clamp(raw_y1, 0, int32_t(render_area_.extent.height));
-      const int32_t cx2 = std::clamp(raw_x2, cx1, int32_t(render_area_.extent.width));
-      const int32_t cy2 = std::clamp(raw_y2, cy1, int32_t(render_area_.extent.height));
+      RenderTarget* clear_rt = color_rt ? color_rt : depth_rt;
+      const HostRect2D host_clear =
+          ScaleGuestRectToRenderTarget(*clear_rt, raw_x1, raw_y1, raw_x2, raw_y2);
+      const int32_t cx1 = std::min(host_clear.x, int32_t(render_area_.extent.width));
+      const int32_t cy1 = std::min(host_clear.y, int32_t(render_area_.extent.height));
+      const int32_t cx2 =
+          std::min(host_clear.x + int32_t(host_clear.width), int32_t(render_area_.extent.width));
+      const int32_t cy2 =
+          std::min(host_clear.y + int32_t(host_clear.height), int32_t(render_area_.extent.height));
       if (cx2 > cx1 && cy2 > cy1) {
         VkClearAttachment attachments[2] = {};
         uint32_t attachment_count = 0;

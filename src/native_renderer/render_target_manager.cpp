@@ -41,8 +41,13 @@ RenderTarget* RenderTargetManager::GetOrCreate(const RenderTargetKey& key, VkCom
 
   auto rt = std::make_unique<RenderTarget>();
   rt->key = key;
-  rt->width = key.width;
-  rt->height = key.height;
+  const RtScale scale = GetRenderTargetScale(key);
+  rt->guest_width = key.width;
+  rt->guest_height = key.height;
+  rt->scale_x = std::max(scale.x, 1u);
+  rt->scale_y = std::max(scale.y, 1u);
+  rt->width = rt->guest_width * rt->scale_x;
+  rt->height = rt->guest_height * rt->scale_y;
   rt->samples = key.msaa == uint32_t(xenos::MsaaSamples::k4X)   ? VK_SAMPLE_COUNT_4_BIT
                 : key.msaa == uint32_t(xenos::MsaaSamples::k2X) ? VK_SAMPLE_COUNT_2_BIT
                                                                  : VK_SAMPLE_COUNT_1_BIT;
@@ -135,7 +140,13 @@ void RenderTargetManager::TransitionToAttachment(RenderTarget& rt, VkCommandBuff
   const auto& dfn = vulkan_device_->functions();
   VkImageMemoryBarrier barrier{};
   barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-  barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+  if (rt.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  } else if (rt.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  } else {
+    barrier.srcAccessMask = 0;
+  }
   barrier.dstAccessMask =
       rt.key.is_depth
           ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
@@ -147,7 +158,10 @@ void RenderTargetManager::TransitionToAttachment(RenderTarget& rt, VkCommandBuff
   barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   barrier.image = rt.image;
   barrier.subresourceRange = rex::ui::vulkan::util::InitializeSubresourceRange(rt.aspect);
-  dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+  const VkPipelineStageFlags src_stage =
+      (rt.layout == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                               : VK_PIPELINE_STAGE_TRANSFER_BIT;
+  dfn.vkCmdPipelineBarrier(cmd, src_stage,
                            rt.key.is_depth ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                                               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
                                            : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -162,10 +176,24 @@ void RenderTargetManager::TransitionToTransferSrc(RenderTarget& rt, VkCommandBuf
   const auto& dfn = vulkan_device_->functions();
   VkImageMemoryBarrier barrier{};
   barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-  barrier.srcAccessMask =
-      rt.key.is_depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-                      : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  barrier.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+  const VkPipelineStageFlags attachment_stage =
+      rt.key.is_depth ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
+                      : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  VkPipelineStageFlags src_stage = attachment_stage;
+  if (rt.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+  } else if (rt.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+    barrier.srcAccessMask = 0;
+    src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+  } else {
+    barrier.srcAccessMask =
+        rt.key.is_depth ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+                        : (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+  }
   barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
   barrier.oldLayout = rt.layout;
   barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -173,12 +201,8 @@ void RenderTargetManager::TransitionToTransferSrc(RenderTarget& rt, VkCommandBuf
   barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   barrier.image = rt.image;
   barrier.subresourceRange = rex::ui::vulkan::util::InitializeSubresourceRange(rt.aspect);
-  dfn.vkCmdPipelineBarrier(cmd,
-                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                               VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+  dfn.vkCmdPipelineBarrier(cmd, src_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                           nullptr, 1, &barrier);
   rt.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 }
 

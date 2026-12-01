@@ -1874,7 +1874,8 @@ bool TextureManager::EnsureScratchBuffer(VkDeviceSize required_bytes) {
       std::max<VkDeviceSize>(rex::align(required_bytes, VkDeviceSize(65536)), 1024u * 1024u);
   if (!rex::ui::vulkan::util::CreateDedicatedAllocationBuffer(
           vulkan_device_, alloc_bytes,
-          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+              VK_BUFFER_USAGE_TRANSFER_DST_BIT,
           rex::ui::vulkan::util::MemoryPurpose::kDeviceLocal, scratch_buffer_,
           scratch_buffer_memory_)) {
     REXLOG_ERROR("TextureManager: Failed to allocate {} byte scratch buffer", alloc_bytes);
@@ -2207,7 +2208,8 @@ bool TextureManager::RecordUploadCommands(TextureEntry& entry, VkCommandBuffer c
   // Ensure any previous transfer/compute use of scratch_buffer_ completes before overwriting.
   VkBufferMemoryBarrier scratch_acquire{};
   scratch_acquire.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-  scratch_acquire.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  scratch_acquire.srcAccessMask =
+      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   scratch_acquire.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   scratch_acquire.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   scratch_acquire.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -3055,6 +3057,28 @@ void TextureManager::MarkGpuResident(uint32_t phys_base, bool is_gpu_resident) {
 
 namespace {
 
+constexpr RtScale GetResolvedTextureScale(const TextureKey& /*key*/) noexcept {
+  return {1u, 1u};
+}
+
+void ExtractFetchExtent(const xenos::xe_gpu_texture_fetch_t& fetch, uint32_t& w_out,
+                        uint32_t& h_out) noexcept {
+  switch (fetch.dimension) {
+    case xenos::DataDimension::k1D:
+      w_out = fetch.size_1d.width + 1u;
+      h_out = 1u;
+      break;
+    case xenos::DataDimension::k3D:
+      w_out = fetch.size_3d.width + 1u;
+      h_out = fetch.size_3d.height + 1u;
+      break;
+    default:
+      w_out = fetch.size_2d.width + 1u;
+      h_out = fetch.size_2d.height + 1u;
+      break;
+  }
+}
+
 uint32_t HostFormatTexelBytes(VkFormat format) {
   switch (format) {
     case VK_FORMAT_R8_UNORM:
@@ -3105,63 +3129,165 @@ bool TextureManager::IsGpuResident(const xenos::xe_gpu_texture_fetch_t& fetch) c
   return it != textures_.end() && it->second.gpu_resident;
 }
 
-bool TextureManager::RecordResolveCopy(const xenos::xe_gpu_texture_fetch_t& fetch, uint32_t level,
-                                       uint32_t slice, VkImage src_image, VkFormat src_format,
-                                       VkImageAspectFlags src_aspect, bool src_multisampled,
-                                       int32_t src_x, int32_t src_y, uint32_t width,
-                                       uint32_t height, int32_t dst_x, int32_t dst_y,
-                                       VkCommandBuffer cmd, uint64_t submission) {
-  if (!initialized_ || cmd == VK_NULL_HANDLE) {
-    return false;
+const char* TextureManager::ResolveFailureReasonName(ResolveFailureReason reason) noexcept {
+  switch (reason) {
+    case ResolveFailureReason::kCommandBufferFailure:
+      return "cmd_buffer_failure";
+    case ResolveFailureReason::kUnsupportedColorRtIndex:
+      return "unsupported_color_rt_idx";
+    case ResolveFailureReason::kMissingSourceRt:
+      return "missing_src_rt";
+    case ResolveFailureReason::kSourceRectOutOfBounds:
+      return "src_rect_oob";
+    case ResolveFailureReason::kInvalidDestFetch:
+      return "invalid_dest_fetch";
+    case ResolveFailureReason::kDestCreateFailed:
+      return "dest_create_failed";
+    case ResolveFailureReason::kDestLevelOutOfBounds:
+      return "dest_level_oob";
+    case ResolveFailureReason::kDestSliceOutOfBounds:
+      return "dest_slice_oob";
+    case ResolveFailureReason::kDestRectOutOfBounds:
+      return "dest_rect_oob";
+    case ResolveFailureReason::kUnsupportedFormat:
+      return "unsupported_format";
+    case ResolveFailureReason::kScratchAllocFailed:
+      return "scratch_alloc_failed";
+    default:
+      return "unknown";
   }
+}
+
+void TextureManager::RecordResolveFailure(const ResolveFailureKey& key) {
+  ++resolve_failures_;
+  if (key.reason < uint32_t(ResolveFailureReason::kCount)) {
+    ++resolve_failures_by_reason_[key.reason];
+  }
+  const uint64_t count = ++resolve_failure_signatures_[key];
+  if (count == 1) {
+    const FormatInfo* fmt_info = FormatInfo::Get(key.dst_guest_format & 0x3Fu);
+    REXLOG_WARN(
+        "TextureManager: resolve failed [{}] src={}{} vk_fmt={} ({}x{}) -> dst={}({}) "
+        "vk_fmt={} ({}x{} level {})",
+        ResolveFailureReasonName(ResolveFailureReason(key.reason)),
+        key.src_is_depth ? "DS" : "RT", key.src_multisampled ? " (MSAA)" : "", key.src_vk_format,
+        key.src_width, key.src_height, fmt_info ? fmt_info->name : "unknown",
+        key.dst_guest_format, key.dst_vk_format, key.dst_width, key.dst_height, key.level);
+  }
+}
+
+bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandBuffer cmd,
+                                       uint64_t submission) {
+  const bool src_is_depth = (req.src_aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+  const bool src_is_color = (req.src_aspect & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+  uint32_t fetch_w = 0, fetch_h = 0;
+  ExtractFetchExtent(req.fetch, fetch_w, fetch_h);
+
+  auto fail = [&](ResolveFailureReason reason, uint32_t dst_guest_fmt, VkFormat dst_vk_fmt,
+                  uint32_t dst_w, uint32_t dst_h) -> bool {
+    ResolveFailureKey fkey{};
+    fkey.reason = uint32_t(reason);
+    fkey.src_is_depth = src_is_depth ? 1u : 0u;
+    fkey.src_multisampled = req.src_multisampled ? 1u : 0u;
+    fkey.src_vk_format = uint32_t(req.src_format);
+    fkey.dst_guest_format = dst_guest_fmt;
+    fkey.dst_vk_format = uint32_t(dst_vk_fmt);
+    fkey.src_width = req.src_guest_width;
+    fkey.src_height = req.src_guest_height;
+    fkey.dst_width = dst_w;
+    fkey.dst_height = dst_h;
+    fkey.level = req.level;
+    RecordResolveFailure(fkey);
+    return false;
+  };
+
+  const uint32_t raw_dst_fmt = uint32_t(GetBaseFormat(req.fetch.format));
+  if (!initialized_ || cmd == VK_NULL_HANDLE || req.src_image == VK_NULL_HANDLE) {
+    return fail(ResolveFailureReason::kCommandBufferFailure, raw_dst_fmt, VK_FORMAT_UNDEFINED,
+                fetch_w, fetch_h);
+  }
+  if (req.guest_width == 0 || req.guest_height == 0) {
+    return fail(ResolveFailureReason::kSourceRectOutOfBounds, raw_dst_fmt, VK_FORMAT_UNDEFINED,
+                fetch_w, fetch_h);
+  }
+
   TextureKey key;
   uint8_t signs = 0;
-  if (!BuildTextureKey(fetch, key, signs)) {
-    ++resolve_failures_;
-    return false;
+  if (!BuildTextureKey(req.fetch, key, signs)) {
+    return fail(ResolveFailureReason::kInvalidDestFetch, raw_dst_fmt, VK_FORMAT_UNDEFINED, fetch_w,
+                fetch_h);
   }
   TextureEntry* entry = FindOrCreateEntry(key);
   if (!entry) {
-    ++resolve_failures_;
-    return false;
-  }
-  if (level > key.mip_max_level) {
-    ++resolve_failures_;
-    return false;
-  }
-  const bool is_3d = key.dimension == xenos::DataDimension::k3D;
-  const uint32_t mip_w = std::max(key.GetWidth() >> level, 1u);
-  const uint32_t mip_h = std::max(key.GetHeight() >> level, 1u);
-  const uint32_t depth_or_layers = is_3d ? std::max(key.GetDepthOrArraySize() >> level, 1u)
-                                         : key.GetDepthOrArraySize();
-  if (slice >= depth_or_layers || dst_x < 0 || dst_y < 0 || uint32_t(dst_x) >= mip_w ||
-      uint32_t(dst_y) >= mip_h) {
-    ++resolve_failures_;
-    return false;
-  }
-  width = std::min(width, mip_w - uint32_t(dst_x));
-  height = std::min(height, mip_h - uint32_t(dst_y));
-  if (!width || !height) {
-    return false;
+    const auto& host_pair = GetHostFormatPair(key);
+    return fail(ResolveFailureReason::kDestCreateFailed, uint32_t(key.format),
+                host_pair.format_unsigned.format, key.GetWidth(), key.GetHeight());
   }
 
   const VkFormat dst_format = entry->image_format;
-  const bool src_is_color = (src_aspect & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
-  const uint32_t src_bytes = HostFormatTexelBytes(src_format);
+  const uint32_t dst_w = key.GetWidth();
+  const uint32_t dst_h = key.GetHeight();
+  if (req.level > key.mip_max_level) {
+    return fail(ResolveFailureReason::kDestLevelOutOfBounds, uint32_t(key.format), dst_format,
+                dst_w, dst_h);
+  }
+  const bool is_3d = key.dimension == xenos::DataDimension::k3D;
+  const uint32_t guest_mip_w = std::max(dst_w >> req.level, 1u);
+  const uint32_t guest_mip_h = std::max(dst_h >> req.level, 1u);
+  const uint32_t depth_or_layers = is_3d ? std::max(key.GetDepthOrArraySize() >> req.level, 1u)
+                                         : key.GetDepthOrArraySize();
+  if (req.slice >= depth_or_layers) {
+    return fail(ResolveFailureReason::kDestSliceOutOfBounds, uint32_t(key.format), dst_format,
+                dst_w, dst_h);
+  }
+  if (req.guest_dst_x < 0 || req.guest_dst_y < 0 || uint32_t(req.guest_dst_x) >= guest_mip_w ||
+      uint32_t(req.guest_dst_y) >= guest_mip_h) {
+    return fail(ResolveFailureReason::kDestRectOutOfBounds, uint32_t(key.format), dst_format,
+                dst_w, dst_h);
+  }
+  const uint32_t copy_guest_w =
+      std::min(req.guest_width, guest_mip_w - uint32_t(req.guest_dst_x));
+  const uint32_t copy_guest_h =
+      std::min(req.guest_height, guest_mip_h - uint32_t(req.guest_dst_y));
+  if (!copy_guest_w || !copy_guest_h) {
+    return fail(ResolveFailureReason::kDestRectOutOfBounds, uint32_t(key.format), dst_format,
+                dst_w, dst_h);
+  }
+
+  const HostRect2D host_src = ScaleGuestRectToHost(
+      req.guest_src_x, req.guest_src_y, req.guest_src_x + int32_t(copy_guest_w),
+      req.guest_src_y + int32_t(copy_guest_h), req.src_guest_width, req.src_guest_height,
+      req.src_scale);
+  const RtScale dst_scale = GetResolvedTextureScale(key);
+  const uint32_t host_mip_w = std::max((dst_w * dst_scale.x) >> req.level, 1u);
+  const uint32_t host_mip_h = std::max((dst_h * dst_scale.y) >> req.level, 1u);
+  HostRect2D host_dst = ScaleGuestRectToHost(
+      req.guest_dst_x, req.guest_dst_y, req.guest_dst_x + int32_t(copy_guest_w),
+      req.guest_dst_y + int32_t(copy_guest_h), guest_mip_w, guest_mip_h, dst_scale);
+  host_dst.width = std::min(host_dst.width, host_mip_w - uint32_t(host_dst.x));
+  host_dst.height = std::min(host_dst.height, host_mip_h - uint32_t(host_dst.y));
+  if (!host_src.width || !host_src.height || !host_dst.width || !host_dst.height) {
+    return fail(ResolveFailureReason::kDestRectOutOfBounds, uint32_t(key.format), dst_format,
+                dst_w, dst_h);
+  }
+
+  const bool same_host_extent =
+      (host_src.width == host_dst.width && host_src.height == host_dst.height);
+  const uint32_t src_bytes = HostFormatTexelBytes(req.src_format);
   const uint32_t dst_bytes = HostFormatTexelBytes(dst_format);
-  enum class Mode { kCopy, kResolve, kBlit, kNone } mode = Mode::kNone;
+  enum class Mode { kCopy, kResolve, kBlit, kDepthBufferCopy, kNone } mode = Mode::kNone;
   if (src_is_color) {
-    if (src_multisampled) {
-      if (src_format == dst_format) {
+    if (req.src_multisampled) {
+      if (req.src_format == dst_format && same_host_extent) {
         mode = Mode::kResolve;
       }
-    } else if (src_format == dst_format && src_bytes != 0) {
+    } else if (req.src_format == dst_format && src_bytes != 0 && same_host_extent) {
       mode = Mode::kCopy;
     } else if (src_bytes && dst_bytes) {
       const auto& ifn = vulkan_device_->vulkan_instance()->functions();
       VkFormatProperties src_props{};
       VkFormatProperties dst_props{};
-      ifn.vkGetPhysicalDeviceFormatProperties(vulkan_device_->physical_device(), src_format,
+      ifn.vkGetPhysicalDeviceFormatProperties(vulkan_device_->physical_device(), req.src_format,
                                               &src_props);
       ifn.vkGetPhysicalDeviceFormatProperties(vulkan_device_->physical_device(), dst_format,
                                               &dst_props);
@@ -3170,27 +3296,60 @@ bool TextureManager::RecordResolveCopy(const xenos::xe_gpu_texture_fetch_t& fetc
         mode = Mode::kBlit;
       }
     }
+  } else if (src_is_depth && !req.src_multisampled && same_host_extent &&
+             (req.src_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+              req.src_format == VK_FORMAT_D32_SFLOAT) &&
+             dst_format == VK_FORMAT_R32_SFLOAT) {
+    mode = Mode::kDepthBufferCopy;
   }
   if (mode == Mode::kNone) {
-    ++resolve_failures_;
-    const uint64_t warn_key = (uint64_t(src_format) << 32) | uint32_t(dst_format) |
-                              (src_multisampled ? (1ull << 63) : 0);
-    if (warned_resolve_formats_.insert(warn_key).second) {
-      REXLOG_WARN(
-          "TextureManager: unsupported resolve {} vk_fmt={}{} -> {} vk_fmt={} ({}x{} level {})",
-          src_is_color ? "color" : "depth", uint32_t(src_format),
-          src_multisampled ? " (MSAA)" : "", FormatInfo::Get(key.format)->name,
-          uint32_t(dst_format), key.GetWidth(), key.GetHeight(), level);
-    }
-    return false;
+    return fail(ResolveFailureReason::kUnsupportedFormat, uint32_t(key.format), dst_format, dst_w,
+                dst_h);
   }
 
   const auto& dfn = vulkan_device_->functions();
+  const VkImageSubresourceLayers src_layers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  const VkImageSubresourceLayers dst_layers{VK_IMAGE_ASPECT_COLOR_BIT, req.level,
+                                            is_3d ? 0u : req.slice, 1};
+  const int32_t dst_z = is_3d ? int32_t(req.slice) : 0;
+
+  VkDeviceSize depth_copy_bytes = 0;
+  if (mode == Mode::kDepthBufferCopy) {
+    depth_copy_bytes = VkDeviceSize(host_src.width) * VkDeviceSize(host_src.height) * sizeof(float);
+    if (!EnsureScratchBuffer(depth_copy_bytes)) {
+      return fail(ResolveFailureReason::kScratchAllocFailed, uint32_t(key.format), dst_format,
+                  dst_w, dst_h);
+    }
+
+    VkBufferMemoryBarrier scratch_to_write{};
+    scratch_to_write.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    scratch_to_write.srcAccessMask =
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    scratch_to_write.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    scratch_to_write.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    scratch_to_write.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    scratch_to_write.buffer = scratch_buffer_;
+    scratch_to_write.offset = 0;
+    scratch_to_write.size = depth_copy_bytes;
+    dfn.vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &scratch_to_write, 0, nullptr);
+
+    VkBufferImageCopy img_to_buf{};
+    img_to_buf.bufferOffset = 0;
+    img_to_buf.bufferRowLength = 0;
+    img_to_buf.bufferImageHeight = 0;
+    img_to_buf.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    img_to_buf.imageOffset = {host_src.x, host_src.y, 0};
+    img_to_buf.imageExtent = {host_src.width, host_src.height, 1};
+    dfn.vkCmdCopyImageToBuffer(cmd, req.src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               scratch_buffer_, 1, &img_to_buf);
+  }
+
   VkImageMemoryBarrier to_dst{};
   to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-  to_dst.srcAccessMask = entry->current_layout == VK_IMAGE_LAYOUT_UNDEFINED
-                             ? 0u
-                             : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+  to_dst.srcAccessMask =
+      entry->current_layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0u : VK_ACCESS_SHADER_READ_BIT;
   to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   to_dst.oldLayout = entry->current_layout;
   to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -3198,49 +3357,75 @@ bool TextureManager::RecordResolveCopy(const xenos::xe_gpu_texture_fetch_t& fetc
   to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   to_dst.image = entry->image;
   to_dst.subresourceRange = rex::ui::vulkan::util::InitializeSubresourceRange();
-  dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           0, 0, nullptr, 0, nullptr, 1, &to_dst);
 
-  VkImageSubresourceLayers src_layers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  VkImageSubresourceLayers dst_layers{VK_IMAGE_ASPECT_COLOR_BIT, level, is_3d ? 0u : slice, 1};
-  const int32_t dst_z = is_3d ? int32_t(slice) : 0;
-  switch (mode) {
-    case Mode::kCopy: {
-      VkImageCopy region{};
-      region.srcSubresource = src_layers;
-      region.srcOffset = {src_x, src_y, 0};
-      region.dstSubresource = dst_layers;
-      region.dstOffset = {dst_x, dst_y, dst_z};
-      region.extent = {width, height, 1};
-      ExtraVk().vkCmdCopyImage(cmd, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, entry->image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-      break;
+  if (mode == Mode::kDepthBufferCopy) {
+    VkBufferMemoryBarrier scratch_to_read{};
+    scratch_to_read.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    scratch_to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    scratch_to_read.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    scratch_to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    scratch_to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    scratch_to_read.buffer = scratch_buffer_;
+    scratch_to_read.offset = 0;
+    scratch_to_read.size = depth_copy_bytes;
+    dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &scratch_to_read, 1,
+                             &to_dst);
+
+    VkBufferImageCopy buf_to_img{};
+    buf_to_img.bufferOffset = 0;
+    buf_to_img.bufferRowLength = 0;
+    buf_to_img.bufferImageHeight = 0;
+    buf_to_img.imageSubresource = dst_layers;
+    buf_to_img.imageOffset = {host_dst.x, host_dst.y, dst_z};
+    buf_to_img.imageExtent = {host_dst.width, host_dst.height, 1};
+    dfn.vkCmdCopyBufferToImage(cmd, scratch_buffer_, entry->image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &buf_to_img);
+  } else {
+    dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+
+    switch (mode) {
+      case Mode::kCopy: {
+        VkImageCopy region{};
+        region.srcSubresource = src_layers;
+        region.srcOffset = {host_src.x, host_src.y, 0};
+        region.dstSubresource = dst_layers;
+        region.dstOffset = {host_dst.x, host_dst.y, dst_z};
+        region.extent = {host_src.width, host_src.height, 1};
+        ExtraVk().vkCmdCopyImage(cmd, req.src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                 entry->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        break;
+      }
+      case Mode::kResolve: {
+        VkImageResolve region{};
+        region.srcSubresource = src_layers;
+        region.srcOffset = {host_src.x, host_src.y, 0};
+        region.dstSubresource = dst_layers;
+        region.dstOffset = {host_dst.x, host_dst.y, dst_z};
+        region.extent = {host_src.width, host_src.height, 1};
+        ExtraVk().vkCmdResolveImage(cmd, req.src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    entry->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        break;
+      }
+      case Mode::kBlit: {
+        VkImageBlit region{};
+        region.srcSubresource = src_layers;
+        region.srcOffsets[0] = {host_src.x, host_src.y, 0};
+        region.srcOffsets[1] = {host_src.x + int32_t(host_src.width),
+                                host_src.y + int32_t(host_src.height), 1};
+        region.dstSubresource = dst_layers;
+        region.dstOffsets[0] = {host_dst.x, host_dst.y, dst_z};
+        region.dstOffsets[1] = {host_dst.x + int32_t(host_dst.width),
+                                host_dst.y + int32_t(host_dst.height), dst_z + 1};
+        ExtraVk().vkCmdBlitImage(cmd, req.src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                 entry->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
+                                 VK_FILTER_NEAREST);
+        break;
+      }
+      default:
+        break;
     }
-    case Mode::kResolve: {
-      VkImageResolve region{};
-      region.srcSubresource = src_layers;
-      region.srcOffset = {src_x, src_y, 0};
-      region.dstSubresource = dst_layers;
-      region.dstOffset = {dst_x, dst_y, dst_z};
-      region.extent = {width, height, 1};
-      ExtraVk().vkCmdResolveImage(cmd, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, entry->image,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-      break;
-    }
-    case Mode::kBlit: {
-      VkImageBlit region{};
-      region.srcSubresource = src_layers;
-      region.srcOffsets[0] = {src_x, src_y, 0};
-      region.srcOffsets[1] = {src_x + int32_t(width), src_y + int32_t(height), 1};
-      region.dstSubresource = dst_layers;
-      region.dstOffsets[0] = {dst_x, dst_y, dst_z};
-      region.dstOffsets[1] = {dst_x + int32_t(width), dst_y + int32_t(height), dst_z + 1};
-      ExtraVk().vkCmdBlitImage(cmd, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, entry->image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
-      break;
-    }
-    default:
-      break;
   }
 
   VkImageMemoryBarrier to_read = to_dst;
@@ -3252,12 +3437,44 @@ bool TextureManager::RecordResolveCopy(const xenos::xe_gpu_texture_fetch_t& fetc
                            0, 0, nullptr, 0, nullptr, 1, &to_read);
   entry->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   entry->gpu_resident = true;
-  entry->resolved_rb_swapped = ((fetch.swizzle & 7u) == 2u && ((fetch.swizzle >> 6) & 7u) == 0u);
+  entry->resolved_rb_swapped =
+      src_is_color && ((req.fetch.swizzle & 7u) == 2u && ((req.fetch.swizzle >> 6) & 7u) == 0u);
   entry->uploaded = true;
   entry->invalidated = false;
   entry->last_usage_submission = submission;
   ++resolve_copies_;
   return true;
+}
+
+void TextureManager::LogResolveSummary() const {
+  REXLOG_INFO("  resolve copies={} resolve failures={}", resolve_copies_, resolve_failures_);
+  if (resolve_failures_ == 0) {
+    return;
+  }
+  for (size_t i = 0; i < resolve_failures_by_reason_.size(); ++i) {
+    if (resolve_failures_by_reason_[i] > 0) {
+      REXLOG_INFO("    failure reason {}: {}",
+                  ResolveFailureReasonName(ResolveFailureReason(i)),
+                  resolve_failures_by_reason_[i]);
+    }
+  }
+  std::vector<std::pair<ResolveFailureKey, uint64_t>> sorted(resolve_failure_signatures_.begin(),
+                                                             resolve_failure_signatures_.end());
+  std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+    if (a.second != b.second) {
+      return a.second > b.second;
+    }
+    return std::memcmp(&a.first, &b.first, sizeof(a.first)) < 0;
+  });
+  for (const auto& [k, count] : sorted) {
+    const FormatInfo* fmt_info = FormatInfo::Get(k.dst_guest_format & 0x3Fu);
+    REXLOG_INFO(
+        "    [{}x] reason={} src={}{} vk_fmt={} ({}x{}) -> dst={}({}) vk_fmt={} ({}x{} level {})",
+        count, ResolveFailureReasonName(ResolveFailureReason(k.reason)),
+        k.src_is_depth ? "DS" : "RT", k.src_multisampled ? " (MSAA)" : "", k.src_vk_format,
+        k.src_width, k.src_height, fmt_info ? fmt_info->name : "unknown", k.dst_guest_format,
+        k.dst_vk_format, k.dst_width, k.dst_height, k.level);
+  }
 }
 
 void TextureManager::LogSummary() const {

@@ -28,6 +28,8 @@
 #include <rex/ui/vulkan/submission_tracker.h>
 #include <rex/ui/vulkan/upload_buffer_pool.h>
 
+#include "native_renderer/render_target_manager.h"
+
 REXCVAR_DECLARE(std::string, ssx_native_texture_dump);
 REXCVAR_DECLARE(bool, ssx_native_texture_watch);
 REXCVAR_DECLARE(bool, ssx_native_texture_stats);
@@ -161,16 +163,73 @@ class TextureManager {
   // Copies (or MSAA-resolves) a region of a host render target into mip `level`
   // / slice `slice` of the texture described by `fetch`, making it GPU-resident
   // so later draws (and Swap) sample the copy. `src_image` must be in
-  // TRANSFER_SRC_OPTIMAL. Returns false if the formats are incompatible.
-  bool RecordResolveCopy(const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
-                         uint32_t level, uint32_t slice, VkImage src_image, VkFormat src_format,
-                         VkImageAspectFlags src_aspect, bool src_multisampled, int32_t src_x,
-                         int32_t src_y, uint32_t width, uint32_t height, int32_t dst_x,
-                         int32_t dst_y, VkCommandBuffer cmd, uint64_t submission);
+  // TRANSFER_SRC_OPTIMAL. Returns false if the copy cannot be recorded.
+  enum class ResolveFailureReason : uint8_t {
+    kCommandBufferFailure = 0,
+    kUnsupportedColorRtIndex,
+    kMissingSourceRt,
+    kSourceRectOutOfBounds,
+    kInvalidDestFetch,
+    kDestCreateFailed,
+    kDestLevelOutOfBounds,
+    kDestSliceOutOfBounds,
+    kDestRectOutOfBounds,
+    kUnsupportedFormat,
+    kScratchAllocFailed,
+    kCount,
+  };
+
+  struct ResolveFailureKey {
+    uint32_t reason = 0;
+    uint32_t src_is_depth = 0;
+    uint32_t src_multisampled = 0;
+    uint32_t src_vk_format = 0;
+    uint32_t dst_guest_format = 0;
+    uint32_t dst_vk_format = 0;
+    uint32_t src_width = 0;
+    uint32_t src_height = 0;
+    uint32_t dst_width = 0;
+    uint32_t dst_height = 0;
+    uint32_t level = 0;
+
+    bool operator==(const ResolveFailureKey& o) const {
+      return std::memcmp(this, &o, sizeof(*this)) == 0;
+    }
+    struct Hasher {
+      size_t operator()(const ResolveFailureKey& k) const {
+        return size_t(rex::XXHasher<ResolveFailureKey>{}(k));
+      }
+    };
+  };
+
+  struct ResolveCopyRequest {
+    rex::graphics::xenos::xe_gpu_texture_fetch_t fetch{};
+    uint32_t level = 0;
+    uint32_t slice = 0;
+    VkImage src_image = VK_NULL_HANDLE;
+    VkFormat src_format = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags src_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    bool src_multisampled = false;
+    uint32_t src_guest_width = 0;
+    uint32_t src_guest_height = 0;
+    RtScale src_scale{1u, 1u};
+    int32_t guest_src_x = 0;
+    int32_t guest_src_y = 0;
+    uint32_t guest_width = 0;
+    uint32_t guest_height = 0;
+    int32_t guest_dst_x = 0;
+    int32_t guest_dst_y = 0;
+  };
+
+  static const char* ResolveFailureReasonName(ResolveFailureReason reason) noexcept;
+
+  bool RecordResolveCopy(const ResolveCopyRequest& req, VkCommandBuffer cmd, uint64_t submission);
+  void RecordResolveFailure(const ResolveFailureKey& key);
 
   uint64_t resolve_copies() const { return resolve_copies_; }
   uint64_t resolve_failures() const { return resolve_failures_; }
 
+  void LogResolveSummary() const;
   void LogSummary() const;
 
  private:
@@ -343,7 +402,9 @@ class TextureManager {
   std::function<void()> pre_record_hook_;
   uint64_t resolve_copies_ = 0;
   uint64_t resolve_failures_ = 0;
-  std::unordered_set<uint64_t> warned_resolve_formats_;
+  std::array<uint64_t, size_t(ResolveFailureReason::kCount)> resolve_failures_by_reason_{};
+  std::unordered_map<ResolveFailureKey, uint64_t, ResolveFailureKey::Hasher>
+      resolve_failure_signatures_;
 
   bool dump_enabled_ = false;
   bool dump_dir_created_ = false;

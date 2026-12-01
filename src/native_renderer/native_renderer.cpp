@@ -1322,8 +1322,7 @@ void NativeRenderer::LogSummary() const {
       render_target_manager_->LogSummary();
     }
     if (texture_manager_) {
-      REXLOG_INFO("  resolve copies={} resolve failures={}", texture_manager_->resolve_copies(),
-                  texture_manager_->resolve_failures());
+      texture_manager_->LogResolveSummary();
     }
   }
 
