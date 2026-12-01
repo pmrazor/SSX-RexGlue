@@ -48,7 +48,9 @@
 The SDK lives in the sibling directory `../rexglue-sdk`. On Windows, work in a shell
 set up by `../rexenv.bat` (vcvars64 + LLVM + CMake + Ninja).
 
-1. SDK: check out v0.10.0, apply `patches/rexglue-sdk-ssx-fixes.patch` (`git am`),
+1. SDK: full clone, `git checkout -B ssx-fixes c94f5eb` (the v0.10.0 release commit; upstream
+   deleted the `v0.10.0` tag), `git submodule update --init --recursive`, apply
+   `patches/rexglue-sdk-ssx-fixes.patch` (`git am`),
    then `cmake --preset win-amd64` and
    `cmake --build out/build/win-amd64 --config Release --target install`.
    Vulkan too: configure with `-DREXGLUE_USE_VULKAN=ON`.
@@ -114,7 +116,7 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
 
 ## SDK changes
 
-- Fixes are made as commits in `../rexglue-sdk` on top of the v0.10.0 tag, then
+- Fixes are made as commits in `../rexglue-sdk` on top of v0.10.0 (commit `c94f5eb`), then
   exported into `patches/rexglue-sdk-ssx-fixes.patch` (format-patch style, applied
   with `git am`). Keep README's "rexglue-sdk fixes" list in sync.
 

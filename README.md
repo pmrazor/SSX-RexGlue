@@ -65,8 +65,17 @@ re-implemented on the host and verified byte-for-byte against the game.
 
 ## Build
 
-1. **rexglue-sdk with the SSX fixes.** Clone rexglue-sdk v0.10.0 and apply
-   `patches/rexglue-sdk-ssx-fixes.patch` (`git am`). On Windows, git checks out
+1. **rexglue-sdk with the SSX fixes.** Clone rexglue-sdk (full clone, not shallow),
+   check out the v0.10.0 release commit and apply the patch. Upstream deleted the
+   `v0.10.0` tag; commit `c94f5eb` ("Release v0.10.0") has the same tree:
+   ```
+   git clone https://github.com/rexglue/rexglue-sdk.git
+   cd rexglue-sdk
+   git checkout -B ssx-fixes c94f5eb
+   git submodule update --init --recursive
+   git am ../ssx/patches/rexglue-sdk-ssx-fixes.patch
+   ```
+   On Windows, git checks out
    libmspack's symlinks as text files; replace the stubs in
    `thirdparty/libmspack/cabextract/mspack` with copies of their targets. Then:
    ```
