@@ -1777,12 +1777,13 @@ bool TextureManager::EnsureScratchBuffer(VkDeviceSize required_bytes) {
   if (required_bytes <= scratch_buffer_size_ && scratch_buffer_ != VK_NULL_HANDLE) {
     return true;
   }
-  const auto& dfn = vulkan_device_->functions();
-  const VkDevice device = vulkan_device_->device();
   if (scratch_buffer_ != VK_NULL_HANDLE) {
-    submission_tracker_->AwaitAllSubmissionsCompletion();
-    rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, scratch_buffer_);
-    rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, scratch_buffer_memory_);
+    // The command buffer being recorded may already reference the old scratch buffer through a
+    // texture_load descriptor set, so it can only be destroyed once the current submission is done.
+    deferred_destroy_buffers_.push_back(
+        {scratch_buffer_, scratch_buffer_memory_, submission_tracker_->GetCurrentSubmission()});
+    scratch_buffer_ = VK_NULL_HANDLE;
+    scratch_buffer_memory_ = VK_NULL_HANDLE;
     scratch_buffer_size_ = 0;
   }
   const VkDeviceSize alloc_bytes =
