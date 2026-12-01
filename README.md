@@ -159,6 +159,8 @@ its container dumped as `ssx_shader_reject_*.bin` in the working directory, at m
 uploads bound textures at each draw call, dumps mip 0 of the first 64 distinct
 non-empty textures as RGBA8 PNGs into `<dir>`, and logs a per-format summary at
 exit),
+`--ssx_native_edram_transfers` (default `true`; with `--ssx_renderer=native`, copies overlapping
+EDRAM tile ranges between aliased host color/depth render targets on first use),
 `--ssx_native_texture_watch` (default `true`; with `--ssx_renderer=native`, detects
 CPU writes into cached textures via physical-memory write watches; `false` rehashes
 every cached texture's guest memory each frame, which is slow),

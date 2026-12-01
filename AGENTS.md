@@ -27,7 +27,8 @@
 | `src/native_renderer/native_renderer_draw.cpp` | Native draw (`DrawIndexed`, `DrawAuto`, `DrawUP`), `ClearF`, and `Resolve` command recording via dynamic rendering |
 | `src/native_renderer/state_decoder.{h,cpp}` | `D3DDevice` big-endian shadow-register decoder into `RegisterFile`, host RT format mapping, and `SystemConstants` builder |
 | `src/native_renderer/buffer_manager.{h,cpp}` | Per-submission ring buffer (`BufferManager`) for vertex streams, converted/expanded index buffers, and constant UBOs |
-| `src/native_renderer/render_target_manager.{h,cpp}` | Host color and depth/stencil EDRAM render target image cache (`RenderTargetManager`; per-target write order and `FindNewerColorAlias` for resolving an MSAA color surface last written through a 1x surface at the same EDRAM base) |
+| `src/native_renderer/render_target_manager.{h,cpp}` | Host color and depth/stencil EDRAM render target image cache (`RenderTargetManager`; 2048-tile EDRAM range/ownership tracker, one-shot alias pair logging and shutdown summary, host-side color/depth 1x↔MSAA and same-layout format-reinterpretation ownership transfers via `--ssx_native_edram_transfers`, and `FindNewerColorAlias` for 1x→MSAA color resolve blits) |
+| `src/native_renderer/alias_transfer_shaders.h` | Precompiled SPIR-V fullscreen vertex shader and 1x/MSAA color, depth, and stencil-bit fragment shaders for `RenderTargetManager` EDRAM ownership transfers |
 | `src/native_renderer/pipeline_cache.{h,cpp}` | Descriptor set/pipeline layouts, SPIR-V `VkShaderModule`, `VkSampler`, and graphics `VkPipeline` cache |
 | `src/native_renderer/vk_extra_functions.h` | Extra device-level Vulkan functions (`vkCmdCopyImage`, `vkCmdBlitImage`, `vkCmdResolveImage`, `vkCmdClearDepthStencilImage`) |
 | `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, image cache with physical-memory write-watch invalidation of CPU-written textures (`--ssx_native_texture_watch`, `--ssx_native_texture_stats`), color and depth resolve copies (incl. EDRAM-alias 2:1 sample downsample blits) with failure breakdown, `--ssx_native_texture_dump` PNG readback test, `--ssx_native_resolve_dump` resolve readback) |
@@ -80,7 +81,7 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--render_target_path_d3d12=rov`, `--gpu_backend=vulkan|d3d12`, `--ssx_show_fps`,
   `--ssx_d3d_trace`, `--ssx_native_draws`, `--ssx_native_draw_log_frames`,
   `--ssx_native_draw_log_start_seconds`, `--ssx_native_draw_log_stride`,
-  `--ssx_native_resolve_dump`,
+  `--ssx_native_edram_transfers`, `--ssx_native_resolve_dump`,
   `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_texture_watch`,
   `--ssx_native_texture_stats`, `--ssx_native_vs_patch_test`.
 - `tools/compare_shots.ps1 -Reference <xenos shots dir> -Test <native shots dir>` pairs

@@ -270,7 +270,7 @@ bool NativeRenderer::CreateSubmissionResources() {
     transient_sizes[3] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16};
     VkDescriptorPoolCreateInfo transient_info{};
     transient_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    transient_info.maxSets = 8192;
+    transient_info.maxSets = 16384;
     transient_info.poolSizeCount = uint32_t(transient_sizes.size());
     transient_info.pPoolSizes = transient_sizes.data();
     if (dfn.vkCreateDescriptorPool(device, &transient_info, nullptr, &slot.transient_pool) !=
@@ -537,6 +537,8 @@ bool NativeRenderer::BeginCommandsLocked() {
   rendering_active_ = false;
   active_color_ = nullptr;
   active_depth_ = nullptr;
+  active_color_written_ = false;
+  active_depth_written_ = false;
 
   if (!null_images_initialized_) {
     std::array<VkImageMemoryBarrier, 3> barriers{};
@@ -577,6 +579,8 @@ void NativeRenderer::EndRenderingLocked() {
   }
   vulkan_device_->functions().vkCmdEndRendering(slots_[current_slot_].cmd);
   rendering_active_ = false;
+  active_color_written_ = false;
+  active_depth_written_ = false;
 }
 
 bool NativeRenderer::SubmitLocked() {
@@ -589,6 +593,8 @@ bool NativeRenderer::SubmitLocked() {
   cmd_open_ = false;
   active_color_ = nullptr;
   active_depth_ = nullptr;
+  active_color_written_ = false;
+  active_depth_written_ = false;
   if (dfn.vkEndCommandBuffer(slot.cmd) != VK_SUCCESS) {
     REXLOG_ERROR("NativeRenderer: vkEndCommandBuffer failed");
     return false;
@@ -649,19 +655,36 @@ bool NativeRenderer::UploadConstantLocked(ConstantUploadCache& cache, const void
   return true;
 }
 
-bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, RenderTarget* depth) {
-  if (rendering_active_ && active_color_ == color && active_depth_ == depth) {
+bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_written,
+                                          AliasOp color_op, RenderTarget* depth,
+                                          bool depth_written, bool stencil_written) {
+  const bool depth_modified = depth_written || stencil_written;
+  if (rendering_active_ && active_color_ == color && active_depth_ == depth &&
+      (!color || !render_target_manager_->NeedsSync(*color)) &&
+      (!depth || !render_target_manager_->NeedsSync(*depth))) {
+    if (color && color_written && !active_color_written_) {
+      render_target_manager_->MarkTilesWritten(*color, false);
+      active_color_written_ = true;
+    }
+    if (depth && depth_modified && !active_depth_written_) {
+      render_target_manager_->MarkTilesWritten(*depth, stencil_written);
+      active_depth_written_ = true;
+    } else if (depth && stencil_written) {
+      depth->stencil_ever_written = true;
+    }
     return true;
   }
   EndRenderingLocked();
   VkCommandBuffer cmd = slots_[current_slot_].cmd;
-  if (color) {
-    render_target_manager_->TransitionToAttachment(*color, cmd);
-    render_target_manager_->MarkWritten(*color);
-  }
+  VkDescriptorPool pool = slots_[current_slot_].transient_pool;
   if (depth) {
+    render_target_manager_->PrepareForRender(*depth, depth_modified, stencil_written,
+                                             AliasOp::kDrawRead, cmd, pool);
     render_target_manager_->TransitionToAttachment(*depth, cmd);
-    render_target_manager_->MarkWritten(*depth);
+  }
+  if (color) {
+    render_target_manager_->PrepareForRender(*color, color_written, false, color_op, cmd, pool);
+    render_target_manager_->TransitionToAttachment(*color, cmd);
   }
   uint32_t width = UINT32_MAX, height = UINT32_MAX;
   for (RenderTarget* rt : {color, depth}) {
@@ -701,6 +724,8 @@ bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, RenderTarget* dep
   rendering_active_ = true;
   active_color_ = color;
   active_depth_ = depth;
+  active_color_written_ = color && color_written;
+  active_depth_written_ = depth && depth_modified;
   render_area_ = info.renderArea;
   return true;
 }
@@ -1303,6 +1328,25 @@ ShaderTestSnapshot NativeRenderer::GetShaderTestSnapshot() const {
   return ShaderManager::Get().GetShaderTestSnapshot();
 }
 
+static const char* HostTopologyName(uint32_t topology) {
+  switch (VkPrimitiveTopology(topology)) {
+    case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+      return "point_list";
+    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+      return "line_list";
+    case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+      return "line_strip";
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+      return "triangle_list";
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+      return "triangle_strip";
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+      return "triangle_fan";
+    default:
+      return "other";
+  }
+}
+
 void NativeRenderer::LogSummary() const {
   const auto* gs = NativeGraphicsSystem::Instance();
   const uint64_t wptr_writes = gs ? gs->post_init_wptr_writes() : 0;
@@ -1337,6 +1381,14 @@ void NativeRenderer::LogSummary() const {
         REXLOG_INFO("  prim type {}: {} draws", i, stats_.prim_counts[i]);
       }
     }
+    for (size_t i = 0; i < stats_.host_topology_counts.size(); ++i) {
+      if (stats_.host_topology_counts[i]) {
+        REXLOG_INFO("  host topology {}: {} draws", HostTopologyName(uint32_t(i)),
+                    stats_.host_topology_counts[i]);
+      }
+    }
+    REXLOG_INFO("  primitive restart: enabled_draws={} reset_index_seen_draws={}",
+                stats_.restart_draws, stats_.reset_index_seen_draws);
     if (buffer_manager_) {
       REXLOG_INFO("  ring: uploaded={} MiB dedup_hits={} high_watermark={} KiB",
                   buffer_manager_->bytes_uploaded_total() >> 20,
@@ -1351,6 +1403,9 @@ void NativeRenderer::LogSummary() const {
     }
     if (texture_manager_) {
       texture_manager_->LogResolveSummary();
+    }
+    if (render_target_manager_) {
+      render_target_manager_->LogAliasSummary();
     }
   }
 

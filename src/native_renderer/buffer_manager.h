@@ -90,7 +90,12 @@ struct IndexConversionResult {
   uint32_t host_index_count = 0;
   rex::graphics::xenos::PrimitiveType host_prim =
       rex::graphics::xenos::PrimitiveType::kTriangleList;
+  // Host primitive restart is enabled for this draw (strip topologies only, and
+  // only when the guest reset index is representable for the index size).
   bool restart = false;
+  // The guest index buffer contained the reset index (even if the host can't
+  // use primitive restart, e.g. after fan/line-loop conversion).
+  bool reset_index_seen = false;
 };
 
 // Converts `count` guest indices at `src` (16 or 32 bit, `endian` swap mode)

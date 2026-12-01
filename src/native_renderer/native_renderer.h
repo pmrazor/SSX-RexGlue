@@ -182,7 +182,8 @@ class NativeRenderer {
   bool BeginCommandsLocked();
   bool SubmitLocked();
   void EndRenderingLocked();
-  bool BeginRenderingLocked(RenderTarget* color, RenderTarget* depth);
+  bool BeginRenderingLocked(RenderTarget* color, bool color_written, AliasOp color_op,
+                            RenderTarget* depth, bool depth_written, bool stencil_written);
   void InvalidateConstantCachesLocked();
   bool UploadConstantLocked(ConstantUploadCache& cache, const void* data, size_t size,
                             uint32_t& offset_out);
@@ -190,8 +191,8 @@ class NativeRenderer {
   // Draw path.
   void ExecuteDrawLocked(const DrawRequest& req);
   DrawResult TryDrawLocked(const DrawRequest& req, uint32_t dev);
-  bool GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, RenderTarget*& color_out,
-                                   RenderTarget*& depth_out);
+  bool GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, bool need_color, bool need_depth,
+                                   RenderTarget*& color_out, RenderTarget*& depth_out);
   bool PresentLocked(rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& context,
                      uint32_t width, uint32_t height, const TextureHandle* frontbuffer);
   bool ShouldLogDrawsLocked() const;
@@ -219,6 +220,8 @@ class NativeRenderer {
   bool rendering_active_ = false;
   RenderTarget* active_color_ = nullptr;
   RenderTarget* active_depth_ = nullptr;
+  bool active_color_written_ = false;
+  bool active_depth_written_ = false;
   VkRect2D render_area_{};
 
   // Null images bound for missing textures.
@@ -270,6 +273,11 @@ class NativeRenderer {
     uint64_t presents_frontbuffer = 0;
     uint64_t presents_fallback = 0;
     std::array<uint64_t, 32> prim_counts{};
+    // Draws by host VkPrimitiveTopology (after fan / line-loop / quad-list
+    // conversion) and primitive restart usage.
+    std::array<uint64_t, 32> host_topology_counts{};
+    uint64_t restart_draws = 0;
+    uint64_t reset_index_seen_draws = 0;
   };
   DrawStats stats_;
   uint64_t frame_draws_ = 0;

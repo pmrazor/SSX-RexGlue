@@ -282,11 +282,14 @@ void NativeRenderer::ExecuteDrawLocked(const DrawRequest& req) {
   }
 }
 
-bool NativeRenderer::GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev,
-                                                 RenderTarget*& color_out,
+bool NativeRenderer::GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, bool need_color,
+                                                 bool need_depth, RenderTarget*& color_out,
                                                  RenderTarget*& depth_out) {
   color_out = nullptr;
   depth_out = nullptr;
+  if (!need_color && !need_depth) {
+    return false;
+  }
   const auto& regs = state_decoder_->regs();
   const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
   const uint32_t pitch = surface_info.surface_pitch;
@@ -310,33 +313,37 @@ bool NativeRenderer::GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev,
     }
     return size;
   };
-  const uint32_t rt0 = LoadGuestU32(base, dev + dev_offsets::kRenderTarget0);
-  if (IsPlausibleGuestAddr(rt0)) {
-    const SurfaceSize size = clamp_size(StateDecoder::ReadSurfaceSize(base, rt0));
-    const auto color_info = regs.Get<reg::RB_COLOR_INFO>();
-    RenderTargetKey key;
-    key.edram_base = color_info.color_base;
-    key.pitch = pitch;
-    key.format = uint32_t(color_info.color_format);
-    key.msaa = uint32_t(surface_info.msaa_samples);
-    key.is_depth = 0;
-    key.width = size.width;
-    key.height = size.height;
-    color_out = get_or_create(key);
+  if (need_color) {
+    const uint32_t rt0 = LoadGuestU32(base, dev + dev_offsets::kRenderTarget0);
+    if (IsPlausibleGuestAddr(rt0)) {
+      const SurfaceSize size = clamp_size(StateDecoder::ReadSurfaceSize(base, rt0));
+      const auto color_info = regs.Get<reg::RB_COLOR_INFO>();
+      RenderTargetKey key;
+      key.edram_base = color_info.color_base;
+      key.pitch = pitch;
+      key.format = uint32_t(color_info.color_format);
+      key.msaa = uint32_t(surface_info.msaa_samples);
+      key.is_depth = 0;
+      key.width = size.width;
+      key.height = size.height;
+      color_out = get_or_create(key);
+    }
   }
-  const uint32_t ds = LoadGuestU32(base, dev + dev_offsets::kDepthStencil);
-  if (IsPlausibleGuestAddr(ds)) {
-    const SurfaceSize size = clamp_size(StateDecoder::ReadSurfaceSize(base, ds));
-    const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
-    RenderTargetKey key;
-    key.edram_base = depth_info.depth_base;
-    key.pitch = pitch;
-    key.format = uint32_t(depth_info.depth_format);
-    key.msaa = uint32_t(surface_info.msaa_samples);
-    key.is_depth = 1;
-    key.width = size.width;
-    key.height = size.height;
-    depth_out = get_or_create(key);
+  if (need_depth) {
+    const uint32_t ds = LoadGuestU32(base, dev + dev_offsets::kDepthStencil);
+    if (IsPlausibleGuestAddr(ds)) {
+      const SurfaceSize size = clamp_size(StateDecoder::ReadSurfaceSize(base, ds));
+      const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+      RenderTargetKey key;
+      key.edram_base = depth_info.depth_base;
+      key.pitch = pitch;
+      key.format = uint32_t(depth_info.depth_format);
+      key.msaa = uint32_t(surface_info.msaa_samples);
+      key.is_depth = 1;
+      key.width = size.width;
+      key.height = size.height;
+      depth_out = get_or_create(key);
+    }
   }
   if (color_out && depth_out &&
       (color_out->samples != depth_out->samples || depth_out->width < color_out->width ||
@@ -413,6 +420,12 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   const reg::RB_DEPTHCONTROL normalized_depth = draw_util::GetNormalizedDepthControl(regs);
   const uint32_t color_mask =
       ps.shader ? draw_util::GetNormalizedColorMask(regs, ps.shader->writes_color_targets()) : 0;
+  const bool need_color = (color_mask & 0xFu) != 0;
+  const bool need_depth = normalized_depth.z_enable || normalized_depth.stencil_enable;
+  if (!need_color && !need_depth) {
+    ++stats_.draws_no_rasterization;
+    return DrawResult::kSkipped;
+  }
 
   if (!BeginCommandsLocked()) {
     return DrawResult::kFailed;
@@ -422,7 +435,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
 
   RenderTarget* color_rt = nullptr;
   RenderTarget* depth_rt = nullptr;
-  if (!GetBoundRenderTargetsLocked(base, dev, color_rt, depth_rt)) {
+  if (!GetBoundRenderTargetsLocked(base, dev, need_color, need_depth, color_rt, depth_rt)) {
     ++stats_.draws_no_rasterization;
     return DrawResult::kSkipped;
   }
@@ -660,6 +673,13 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   if (!conv.host_index_count) {
     return DrawResult::kSkipped;
   }
+  ++stats_.host_topology_counts[uint32_t(HostTopology(conv.host_prim)) & 31u];
+  if (conv.restart) {
+    ++stats_.restart_draws;
+  }
+  if (conv.reset_index_seen) {
+    ++stats_.reset_index_seen_draws;
+  }
 
   // --- Constants ---------------------------------------------------------------
   draw_util::ViewportInfo viewport_info;
@@ -825,7 +845,40 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   }
 
   // --- Record ------------------------------------------------------------------
-  if (!BeginRenderingLocked(color_rt, depth_rt)) {
+  const auto stencil_front = regs.Get<reg::RB_STENCILREFMASK>();
+  const auto stencil_back =
+      (primitive_polygonal && normalized_depth.backface_enable)
+          ? regs.Get<reg::RB_STENCILREFMASK>(rex::graphics::XE_GPU_REG_RB_STENCILREFMASK_BF)
+          : stencil_front;
+  auto face_writes_stencil = [](const uint32_t ops[4], uint32_t write_mask) {
+    return write_mask != 0u &&
+           (ops[0] != VK_STENCIL_OP_KEEP || ops[1] != VK_STENCIL_OP_KEEP ||
+            ops[2] != VK_STENCIL_OP_KEEP);
+  };
+  const bool stencil_written =
+      depth_rt && normalized_depth.stencil_enable &&
+      (face_writes_stencil(key.stencil_front, stencil_front.stencilwritemask) ||
+       (primitive_polygonal && normalized_depth.backface_enable &&
+        face_writes_stencil(key.stencil_back, stencil_back.stencilwritemask)));
+  const bool depth_written =
+      depth_rt && normalized_depth.z_enable && normalized_depth.z_write_enable;
+  draw_util::Scissor scissor;
+  draw_util::GetScissor(regs, scissor);
+  bool full_color_overwrite = false;
+  if (color_rt && !key.blend_enable && key.color_write_mask == 0xFu &&
+      viewport_info.xy_offset[0] <= 0 && viewport_info.xy_offset[1] <= 0 &&
+      viewport_info.xy_offset[0] + int32_t(viewport_info.xy_extent[0]) >=
+          int32_t(color_rt->width) &&
+      viewport_info.xy_offset[1] + int32_t(viewport_info.xy_extent[1]) >=
+          int32_t(color_rt->height) &&
+      scissor.offset[0] == 0u && scissor.offset[1] == 0u &&
+      scissor.extent[0] >= color_rt->width && scissor.extent[1] >= color_rt->height) {
+    full_color_overwrite = true;
+  }
+  const AliasOp color_op =
+      full_color_overwrite ? AliasOp::kDrawPossibleOverwrite : AliasOp::kDrawRead;
+  if (!BeginRenderingLocked(color_rt, color_rt != nullptr, color_op, depth_rt, depth_written,
+                            stencil_written)) {
     return DrawResult::kFailed;
   }
   dfn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -856,8 +909,6 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   viewport.maxDepth = viewport_info.z_max;
   dfn.vkCmdSetViewport(cmd, 0, 1, &viewport);
 
-  draw_util::Scissor scissor;
-  draw_util::GetScissor(regs, scissor);
   VkRect2D scissor_rect;
   scissor_rect.offset.x = int32_t(std::min(scissor.offset[0], render_area_.extent.width));
   scissor_rect.offset.y = int32_t(std::min(scissor.offset[1], render_area_.extent.height));
@@ -882,11 +933,6 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_RED), regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_GREEN),
       regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_BLUE), regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_ALPHA)};
   dfn.vkCmdSetBlendConstants(cmd, blend_constants);
-  const auto stencil_front = regs.Get<reg::RB_STENCILREFMASK>();
-  const auto stencil_back =
-      (primitive_polygonal && normalized_depth.backface_enable)
-          ? regs.Get<reg::RB_STENCILREFMASK>(rex::graphics::XE_GPU_REG_RB_STENCILREFMASK_BF)
-          : stencil_front;
   dfn.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil_front.stencilref);
   dfn.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, stencil_back.stencilref);
   dfn.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil_front.stencilmask);
@@ -942,10 +988,12 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
   }
   RenderTarget* color_rt = nullptr;
   RenderTarget* depth_rt = nullptr;
-  if (!GetBoundRenderTargetsLocked(base, dev, color_rt, depth_rt)) {
+  const bool want_color = (flags & 0xFu) != 0;
+  const bool want_depth = (flags & 0x30u) != 0;
+  if (!GetBoundRenderTargetsLocked(base, dev, want_color, want_depth, color_rt, depth_rt)) {
     return;
   }
-  const bool clear_color = (flags & 0xFu) && color_rt;
+  const bool clear_color = want_color && color_rt;
   const bool clear_depth = (flags & 0x10u) && depth_rt;
   const bool clear_stencil = (flags & 0x20u) && depth_rt;
   if (!clear_color && !clear_depth && !clear_stencil) {
@@ -976,10 +1024,35 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
     x2 = std::min(x2, int32_t(LoadGuestU32(base, dev + dev_offsets::kScissorRect + 8)));
     y2 = std::min(y2, int32_t(LoadGuestU32(base, dev + dev_offsets::kScissorRect + 12)));
   }
-  if (!BeginRenderingLocked(color_rt, depth_rt)) {
+  const HostRect2D host_clear = ScaleGuestRectToRenderTarget(*size_rt, x1, y1, x2, y2);
+  if (host_clear.width == 0 || host_clear.height == 0) {
     return;
   }
-  const HostRect2D host_clear = ScaleGuestRectToRenderTarget(*size_rt, x1, y1, x2, y2);
+  const bool need_end_for_sync =
+      (clear_color && render_target_manager_->NeedsPartialClearSync(*color_rt, x1, y1, x2, y2,
+                                                                    false, false)) ||
+      ((clear_depth || clear_stencil) &&
+       render_target_manager_->NeedsPartialClearSync(*depth_rt, x1, y1, x2, y2, clear_depth,
+                                                     clear_stencil));
+  if (need_end_for_sync) {
+    EndRenderingLocked();
+  }
+  VkCommandBuffer cmd = slots_[current_slot_].cmd;
+  VkDescriptorPool pool = slots_[current_slot_].transient_pool;
+  if (clear_color) {
+    render_target_manager_->PrepareForClear(*color_rt, x1, y1, x2, y2, false, false, false, cmd,
+                                            pool);
+  }
+  if (clear_depth || clear_stencil) {
+    render_target_manager_->PrepareForClear(*depth_rt, x1, y1, x2, y2, clear_depth, clear_stencil,
+                                            (stencil & 0xFFu) != 0u, cmd, pool);
+  }
+  RenderTarget* active_c = clear_color ? color_rt : nullptr;
+  RenderTarget* active_d = (clear_depth || clear_stencil) ? depth_rt : nullptr;
+  if (!BeginRenderingLocked(active_c, clear_color, AliasOp::kDrawPossibleOverwrite, active_d,
+                            clear_depth, clear_stencil && (stencil & 0xFFu) != 0u)) {
+    return;
+  }
   const int32_t hx1 = std::min(host_clear.x, int32_t(render_area_.extent.width));
   const int32_t hy1 = std::min(host_clear.y, int32_t(render_area_.extent.height));
   const int32_t hx2 =
@@ -1090,15 +1163,17 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
     }
     return;
   }
-  RenderTarget* color_rt = nullptr;
-  RenderTarget* depth_rt = nullptr;
-  GetBoundRenderTargetsLocked(base, dev, color_rt, depth_rt);
   const bool unsupported_color_rt = !is_depth && (flags & 0x3u) != 0;
   if (unsupported_color_rt &&
       warned_keys_.insert(0x410000000ull | (flags & 0x3u)).second) {
     REXLOG_WARN("NativeRenderer: Resolve requested color RT {} (M1 supports RT0 only)",
                 flags & 0x3u);
   }
+  const bool need_color = (!is_depth && !unsupported_color_rt && has_dest) || clear_color;
+  const bool need_depth = (is_depth && has_dest) || clear_ds;
+  RenderTarget* color_rt = nullptr;
+  RenderTarget* depth_rt = nullptr;
+  GetBoundRenderTargetsLocked(base, dev, need_color, need_depth, color_rt, depth_rt);
   RenderTarget* src = unsupported_color_rt ? nullptr : (is_depth ? depth_rt : color_rt);
   RenderTarget* size_rt = src ? src : (color_rt ? color_rt : depth_rt);
   if (!size_rt) {
@@ -1143,14 +1218,14 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
             TextureManager::ReadFetchConstantFromD3DTexture(base, dest_texture);
         EndRenderingLocked();
         VkCommandBuffer cmd = slots_[current_slot_].cmd;
-        // EDRAM aliasing: an MSAA color surface whose EDRAM was last written through a 1x
-        // surface (SSX's 4x MSAA 560x292 view of the 1120x584 HDR scene) resolves from the
-        // 1x image, downsampling its 2x2 (4x) / 1x2 (2x) pixel blocks as the samples.
+        // EDRAM aliasing: transfer any newer overlapping tiles into `src`, or resolve directly
+        // from a 1x color alias when the whole source rect was last written there.
         RenderTarget* copy_src = src;
-        if (!is_depth && src->samples != VK_SAMPLE_COUNT_1_BIT) {
-          if (RenderTarget* alias = render_target_manager_->FindNewerColorAlias(*src)) {
-            copy_src = alias;
-          }
+        RenderTarget* alias_1x = nullptr;
+        render_target_manager_->PrepareForResolve(
+            *src, gx1, gy1, gx2, gy2, cmd, slots_[current_slot_].transient_pool, alias_1x);
+        if (alias_1x != nullptr) {
+          copy_src = alias_1x;
         }
         render_target_manager_->TransitionToTransferSrc(*copy_src, cmd);
         TextureManager::ResolveCopyRequest req{};
@@ -1217,42 +1292,68 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
   const bool do_clear_color = clear_color && (color_rt != nullptr);
   const bool do_clear_ds = clear_ds && (depth_rt != nullptr);
   if (do_clear_color || do_clear_ds) {
-    if (BeginRenderingLocked(color_rt, depth_rt)) {
-      RenderTarget* clear_rt = color_rt ? color_rt : depth_rt;
-      const HostRect2D host_clear =
-          ScaleGuestRectToRenderTarget(*clear_rt, raw_x1, raw_y1, raw_x2, raw_y2);
-      const int32_t cx1 = std::min(host_clear.x, int32_t(render_area_.extent.width));
-      const int32_t cy1 = std::min(host_clear.y, int32_t(render_area_.extent.height));
-      const int32_t cx2 =
-          std::min(host_clear.x + int32_t(host_clear.width), int32_t(render_area_.extent.width));
-      const int32_t cy2 =
-          std::min(host_clear.y + int32_t(host_clear.height), int32_t(render_area_.extent.height));
-      if (cx2 > cx1 && cy2 > cy1) {
-        VkClearAttachment attachments[2] = {};
-        uint32_t attachment_count = 0;
-        if (do_clear_color) {
-          VkClearAttachment& a = attachments[attachment_count++];
-          a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-          a.colorAttachment = 0;
-          if (IsPlausibleGuestAddr(clear_color_addr)) {
-            for (uint32_t c = 0; c < 4; ++c) {
-              a.clearValue.color.float32[c] = LoadGuestF32(base, clear_color_addr + c * 4u);
+    RenderTarget* clear_rt = do_clear_color ? color_rt : depth_rt;
+    const int32_t cgx1 = std::clamp(raw_x1, 0, int32_t(clear_rt->guest_width));
+    const int32_t cgy1 = std::clamp(raw_y1, 0, int32_t(clear_rt->guest_height));
+    const int32_t cgx2 = std::clamp(raw_x2, cgx1, int32_t(clear_rt->guest_width));
+    const int32_t cgy2 = std::clamp(raw_y2, cgy1, int32_t(clear_rt->guest_height));
+    if (cgx2 > cgx1 && cgy2 > cgy1) {
+      const bool need_end_for_sync =
+          (do_clear_color && render_target_manager_->NeedsPartialClearSync(
+                                 *color_rt, cgx1, cgy1, cgx2, cgy2, false, false)) ||
+          (do_clear_ds && render_target_manager_->NeedsPartialClearSync(
+                              *depth_rt, cgx1, cgy1, cgx2, cgy2, true, true));
+      if (need_end_for_sync) {
+        EndRenderingLocked();
+      }
+      VkCommandBuffer cmd = slots_[current_slot_].cmd;
+      VkDescriptorPool pool = slots_[current_slot_].transient_pool;
+      if (do_clear_color) {
+        render_target_manager_->PrepareForClear(*color_rt, cgx1, cgy1, cgx2, cgy2, false, false,
+                                                false, cmd, pool);
+      }
+      if (do_clear_ds) {
+        render_target_manager_->PrepareForClear(*depth_rt, cgx1, cgy1, cgx2, cgy2, true, true,
+                                                (clear_stencil & 0xFFu) != 0u, cmd, pool);
+      }
+      if (BeginRenderingLocked(do_clear_color ? color_rt : nullptr, do_clear_color,
+                               AliasOp::kDrawPossibleOverwrite, do_clear_ds ? depth_rt : nullptr,
+                               do_clear_ds, do_clear_ds && (clear_stencil & 0xFFu) != 0u)) {
+        const HostRect2D host_clear =
+            ScaleGuestRectToRenderTarget(*clear_rt, cgx1, cgy1, cgx2, cgy2);
+        const int32_t cx1 = std::min(host_clear.x, int32_t(render_area_.extent.width));
+        const int32_t cy1 = std::min(host_clear.y, int32_t(render_area_.extent.height));
+        const int32_t cx2 =
+            std::min(host_clear.x + int32_t(host_clear.width), int32_t(render_area_.extent.width));
+        const int32_t cy2 = std::min(host_clear.y + int32_t(host_clear.height),
+                                     int32_t(render_area_.extent.height));
+        if (cx2 > cx1 && cy2 > cy1) {
+          VkClearAttachment attachments[2] = {};
+          uint32_t attachment_count = 0;
+          if (do_clear_color) {
+            VkClearAttachment& a = attachments[attachment_count++];
+            a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            a.colorAttachment = 0;
+            if (IsPlausibleGuestAddr(clear_color_addr)) {
+              for (uint32_t c = 0; c < 4; ++c) {
+                a.clearValue.color.float32[c] = LoadGuestF32(base, clear_color_addr + c * 4u);
+              }
             }
           }
+          if (do_clear_ds) {
+            VkClearAttachment& a = attachments[attachment_count++];
+            a.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+            a.clearValue.depthStencil.depth = std::clamp(clear_z, 0.0f, 1.0f);
+            a.clearValue.depthStencil.stencil = clear_stencil & 0xFFu;
+          }
+          VkClearRect clear_rect{};
+          clear_rect.rect.offset = {cx1, cy1};
+          clear_rect.rect.extent = {uint32_t(cx2 - cx1), uint32_t(cy2 - cy1)};
+          clear_rect.baseArrayLayer = 0;
+          clear_rect.layerCount = 1;
+          vulkan_device_->functions().vkCmdClearAttachments(
+              slots_[current_slot_].cmd, attachment_count, attachments, 1, &clear_rect);
         }
-        if (do_clear_ds) {
-          VkClearAttachment& a = attachments[attachment_count++];
-          a.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-          a.clearValue.depthStencil.depth = std::clamp(clear_z, 0.0f, 1.0f);
-          a.clearValue.depthStencil.stencil = clear_stencil & 0xFFu;
-        }
-        VkClearRect clear_rect{};
-        clear_rect.rect.offset = {cx1, cy1};
-        clear_rect.rect.extent = {uint32_t(cx2 - cx1), uint32_t(cy2 - cy1)};
-        clear_rect.baseArrayLayer = 0;
-        clear_rect.layerCount = 1;
-        vulkan_device_->functions().vkCmdClearAttachments(
-            slots_[current_slot_].cmd, attachment_count, attachments, 1, &clear_rect);
       }
     }
   }

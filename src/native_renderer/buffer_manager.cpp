@@ -169,6 +169,26 @@ inline uint32_t ReadRawIndex(const uint8_t* src, bool is_32bit, uint32_t i) {
   return v;
 }
 
+// Guest primitive types for which the Xenos GPU applies
+// VGT_MULTI_PRIM_IB_RESET_INDX. The SDK primitive processor enables primitive
+// reset only for these; list topologies are explicitly excluded because Vulkan
+// disallows primitive restart for lists.
+bool GuestPrimitiveUsesRestart(xenos::PrimitiveType prim) {
+  switch (prim) {
+    case xenos::PrimitiveType::kLineStrip:
+    case xenos::PrimitiveType::kTriangleFan:
+    case xenos::PrimitiveType::kTriangleStrip:
+    case xenos::PrimitiveType::kLineLoop:
+    case xenos::PrimitiveType::kQuadStrip:
+    case xenos::PrimitiveType::kPolygon:
+    case xenos::PrimitiveType::k2DLineStrip:
+    case xenos::PrimitiveType::k2DTriStrip:
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace
 
 bool PrimitiveNeedsHostIndices(xenos::PrimitiveType prim) {
@@ -183,7 +203,7 @@ uint32_t GetConvertedIndexCapacity(xenos::PrimitiveType prim, uint32_t count) {
     case xenos::PrimitiveType::kTriangleFan:
       return count >= 3u ? (count - 2u) * 3u : 0u;
     case xenos::PrimitiveType::kLineLoop:
-      return count + 1u;
+      return count > 1u ? count + 1u : 0u;
     default:
       return count;
   }
@@ -194,19 +214,23 @@ IndexConversionResult ConvertGuestIndices(const uint8_t* src, bool is_32bit, xen
                                           bool restart_enabled, uint32_t restart_index,
                                           uint32_t* dst) {
   IndexConversionResult result;
-  const uint32_t restart_guest = is_32bit ? (restart_index & 0xFFFFFFu) : (restart_index & 0xFFFFu);
+  // Match the SDK primitive processor: primitive reset exists only for
+  // strips/fans/loops, and for 16-bit indices a reset index above 0xFFFF can't
+  // be stored in the index buffer, so it's treated as disabled (e.g. a reset
+  // value of 0xFFFFFF must not turn 0xFFFF vertex indices into restarts).
+  const bool restart = restart_enabled && GuestPrimitiveUsesRestart(prim) &&
+                       (is_32bit || restart_index <= UINT16_MAX);
+  // The 360's GPU only uses the low 24 bits of a 32-bit index. `restart_index`
+  // is compared in guest numeric order, like the SDK does after its GpuSwap.
   auto load = [&](uint32_t i) -> uint32_t {
-    uint32_t v = SwapIndex(ReadRawIndex(src, is_32bit, i), is_32bit, endian);
-    if (restart_enabled) {
-      const uint32_t cmp = is_32bit ? (v & 0xFFFFFFu) : v;
-      if (cmp == restart_guest) {
-        return UINT32_MAX;
-      }
-    }
+    const uint32_t v = SwapIndex(ReadRawIndex(src, is_32bit, i), is_32bit, endian);
     return is_32bit ? (v & 0xFFFFFFu) : v;
   };
+  auto is_reset = [&](uint32_t guest_index) { return restart && guest_index == restart_index; };
   switch (prim) {
     case xenos::PrimitiveType::kQuadList: {
+      // Lists never use primitive reset (the SDK doesn't enable it for quad
+      // lists either), so indices are passed through unchanged.
       const uint32_t quads = count / 4u;
       for (uint32_t q = 0; q < quads; ++q) {
         const uint32_t i0 = load(q * 4u + 0u), i1 = load(q * 4u + 1u), i2 = load(q * 4u + 2u),
@@ -220,37 +244,96 @@ IndexConversionResult ConvertGuestIndices(const uint8_t* src, bool is_32bit, xen
       break;
     }
     case xenos::PrimitiveType::kTriangleFan: {
-      if (count >= 3u) {
-        const uint32_t i0 = load(0);
-        for (uint32_t t = 0; t + 2u < count; ++t) {
-          dst[t * 3u + 0u] = i0;
-          dst[t * 3u + 1u] = load(t + 1u);
-          dst[t * 3u + 2u] = load(t + 2u);
+      // Split into runs at the reset index like the SDK primitive processor
+      // (GetMultiPrimitiveHostIndexCountAndRanges + TriangleFanToList) and emit
+      // each fan in the SDK's (v1, v2, v0) order.
+      uint32_t out = 0;
+      uint32_t run_len = 0;
+      uint32_t first = 0;
+      uint32_t previous = 0;
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t v = load(i);
+        if (is_reset(v)) {
+          result.reset_index_seen = true;
+          run_len = 0;
+          continue;
         }
-        result.host_index_count = (count - 2u) * 3u;
+        if (run_len == 0) {
+          first = v;
+        } else if (run_len == 1) {
+          previous = v;
+        } else {
+          dst[out++] = previous;
+          dst[out++] = v;
+          dst[out++] = first;
+          previous = v;
+        }
+        ++run_len;
       }
+      result.host_index_count = out;
       result.host_prim = xenos::PrimitiveType::kTriangleList;
       break;
     }
     case xenos::PrimitiveType::kLineLoop: {
-      for (uint32_t i = 0; i < count; ++i) {
-        dst[i] = load(i);
+      // Split at the reset index like the SDK (LineLoopToStrip per range); the
+      // host line strip itself doesn't need primitive restart.
+      uint32_t out = 0;
+      uint32_t run_len = 0;
+      uint32_t first = 0;
+      for (uint32_t i = 0; i <= count; ++i) {
+        const bool at_end = i == count;
+        if (!at_end) {
+          const uint32_t v = load(i);
+          if (is_reset(v)) {
+            result.reset_index_seen = true;
+          } else {
+            if (run_len == 0) {
+              first = v;
+            }
+            dst[out++] = v;
+            ++run_len;
+            continue;
+          }
+        }
+        // Reset index or end of the indices: close the current loop run.
+        if (run_len > 1) {
+          dst[out++] = first;
+        } else if (run_len == 1) {
+          // A single vertex draws no lines (GetLineLoopStripIndexCount).
+          --out;
+        }
+        run_len = 0;
       }
-      if (count) {
-        dst[count] = dst[0];
-      }
-      result.host_index_count = count ? count + 1u : 0u;
+      result.host_index_count = out;
       result.host_prim = xenos::PrimitiveType::kLineStrip;
       break;
     }
+    case xenos::PrimitiveType::kTriangleStrip:
+    case xenos::PrimitiveType::kLineStrip: {
+      // Host strips can use Vulkan primitive restart (UINT32_MAX for 32-bit
+      // host indices) instead of splitting the draw.
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t v = load(i);
+        if (is_reset(v)) {
+          dst[i] = UINT32_MAX;
+          result.reset_index_seen = true;
+        } else {
+          dst[i] = v;
+        }
+      }
+      result.host_index_count = count;
+      result.host_prim = prim;
+      result.restart = restart;
+      break;
+    }
     default: {
+      // List topologies (point/line/triangle lists): pass the indices through
+      // unchanged, primitive restart must stay disabled for lists.
       for (uint32_t i = 0; i < count; ++i) {
         dst[i] = load(i);
       }
       result.host_index_count = count;
       result.host_prim = prim;
-      result.restart = restart_enabled && (prim == xenos::PrimitiveType::kTriangleStrip ||
-                                           prim == xenos::PrimitiveType::kLineStrip);
       break;
     }
   }
@@ -274,23 +357,25 @@ IndexConversionResult GenerateAutoIndices(uint32_t count, xenos::PrimitiveType p
       break;
     }
     case xenos::PrimitiveType::kTriangleFan: {
+      // Match the SDK's builtin fan->list index buffer: (v1, v2, v0).
       for (uint32_t t = 0; t + 2u < count; ++t) {
-        dst[t * 3u + 0u] = 0u;
-        dst[t * 3u + 1u] = t + 1u;
-        dst[t * 3u + 2u] = t + 2u;
+        dst[t * 3u + 0u] = t + 1u;
+        dst[t * 3u + 1u] = t + 2u;
+        dst[t * 3u + 2u] = 0u;
       }
       result.host_index_count = count >= 3u ? (count - 2u) * 3u : 0u;
       result.host_prim = xenos::PrimitiveType::kTriangleList;
       break;
     }
     case xenos::PrimitiveType::kLineLoop: {
-      for (uint32_t i = 0; i < count; ++i) {
-        dst[i] = i;
-      }
-      if (count) {
+      // To match the SDK's GetLineLoopStripIndexCount: 1 vertex draws nothing.
+      if (count > 1u) {
+        for (uint32_t i = 0; i < count; ++i) {
+          dst[i] = i;
+        }
         dst[count] = 0;
+        result.host_index_count = count + 1u;
       }
-      result.host_index_count = count ? count + 1u : 0u;
       result.host_prim = xenos::PrimitiveType::kLineStrip;
       break;
     }
