@@ -2,8 +2,9 @@
 //
 // Host color / depth-stencil images standing in for guest EDRAM surfaces
 // (docs/native-renderer.md §4.3). Keyed by EDRAM base, pitch, format, MSAA and
-// the D3DSurface size; EDRAM aliasing between differently-keyed surfaces is not
-// emulated in M1 (each key owns its own image).
+// the D3DSurface size. Each key owns its own image; the only EDRAM aliasing emulated is
+// resolving an MSAA color surface whose samples were last written through a 1x surface at
+// the same EDRAM base (FindNewerColorAlias).
 
 #pragma once
 
@@ -30,6 +31,14 @@ struct HostRect2D {
   uint32_t width = 0;
   uint32_t height = 0;
 };
+
+// Pixel -> EDRAM sample grid scale of an xenos::MsaaSamples value (2x MSAA stores the two
+// samples of a pixel vertically, 4x MSAA as a 2x2 block).
+inline constexpr RtScale MsaaSampleScale(uint32_t msaa) noexcept {
+  return msaa >= uint32_t(rex::graphics::xenos::MsaaSamples::k4X)   ? RtScale{2u, 2u}
+         : msaa == uint32_t(rex::graphics::xenos::MsaaSamples::k2X) ? RtScale{1u, 2u}
+                                                                     : RtScale{1u, 1u};
+}
 
 struct RenderTargetKey {
   uint32_t edram_base = 0;
@@ -89,6 +98,8 @@ struct RenderTarget {
   uint32_t width = 0;
   uint32_t height = 0;
   VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  // Order of the last host write (rendering begin / clear); 0 = never written.
+  uint64_t write_seq = 0;
 };
 
 inline HostRect2D ScaleGuestRectToRenderTarget(const RenderTarget& rt, int32_t guest_x1,
@@ -116,6 +127,16 @@ class RenderTargetManager {
     return it != targets_.end() ? it->second.get() : nullptr;
   }
 
+  // Records that `rt` is (about to be) written by rendering or a clear.
+  void MarkWritten(RenderTarget& rt) { rt.write_seq = ++write_seq_counter_; }
+
+  // EDRAM aliasing: for an MSAA color target, returns the most recently written 1x color
+  // target that shares its EDRAM base and format and whose pixel grid is the MSAA target's
+  // sample grid (same EDRAM rows), if it was written after `rt`. SSX renders its HDR scene
+  // into a 1x 1120x584 7e3 surface and resolves the same EDRAM through a 4x MSAA 560x292
+  // surface as a cheap 2x downsample for the luminance / bloom chain.
+  RenderTarget* FindNewerColorAlias(const RenderTarget& rt) const;
+
   // Layout transitions (outside dynamic rendering).
   void TransitionToAttachment(RenderTarget& rt, VkCommandBuffer cmd);
   void TransitionToTransferSrc(RenderTarget& rt, VkCommandBuffer cmd);
@@ -127,6 +148,7 @@ class RenderTargetManager {
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   std::unordered_map<RenderTargetKey, std::unique_ptr<RenderTarget>, RenderTargetKey::Hasher>
       targets_;
+  uint64_t write_seq_counter_ = 0;
 };
 
 }  // namespace ssx::native

@@ -142,8 +142,15 @@ An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it)
 Diagnostics (off by default): `--ssx_d3d_trace` (traces guest D3D9 API calls,
 histograms, shader blob counts, and dead-path checks, overwriting
 `ssx_d3d_trace.txt` next to the exe every 10 s and at exit),
-`--ssx_native_draw_log_frames=N` (with `--ssx_renderer=native`, logs every draw,
-clear, and resolve for the first `N` frames containing draws),
+`--ssx_native_draw_log_frames=N` (with `--ssx_renderer=native`, logs every draw
+with its bound textures' fetch constants, clear, and resolve for `N` frames containing
+draws), `--ssx_native_draw_log_start_seconds=S` (starts that window at the first frame
+`S` seconds after the first guest swap instead of the first frame),
+`--ssx_native_draw_log_stride=K` (logs every `K`th frame of the window, so `N` logged
+frames span `N*K` frames), `--ssx_native_resolve_dump=<dir>` (during the draw-log
+window, reads back every resolve destination after its copy, logs per-channel float
+min/max/mean and writes it as a PNG clamped to [0, 1] into `<dir>`; stalls the GPU after
+each resolve),
 `--ssx_native_shader_test` (with `--ssx_renderer=native`, translates each
 distinct VS/PS microcode program via `SpirvShaderTranslator` and logs OK/failed
 counts at shutdown and in `ssx_d3d_trace.txt`; malformed microcode is skipped, counted and

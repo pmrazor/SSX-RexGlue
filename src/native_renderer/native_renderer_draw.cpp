@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 
@@ -230,7 +231,12 @@ void NativeRenderer::DrawUP(uint8_t* base, uint32_t dev, uint32_t prim, uint32_t
 
 bool NativeRenderer::ShouldLogDrawsLocked() const {
   const int32_t frames = REXCVAR_GET(ssx_native_draw_log_frames);
-  return frames > 0 && frame_index_ < uint64_t(frames);
+  if (frames <= 0 || log_start_frame_ == UINT64_MAX || frame_index_ < log_start_frame_) {
+    return false;
+  }
+  const uint64_t stride = uint64_t(std::max(REXCVAR_GET(ssx_native_draw_log_stride), 1));
+  const uint64_t offset = frame_index_ - log_start_frame_;
+  return offset % stride == 0 && offset / stride < uint64_t(frames);
 }
 
 void NativeRenderer::ExecuteDrawLocked(const DrawRequest& req) {
@@ -445,6 +451,24 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       sys_in.texture_swizzled_signs[tb.fetch_constant] = texture_util::SwizzleSigns(fetch);
       VkImageView view = VK_NULL_HANDLE;
       TextureHandle h = texture_manager_->ResolveFetchConstant(fetch, cmd, open_submission_);
+      if (log_draw) {
+        REXLOG_INFO(
+            "  tex {} fc{} base=0x{:08X} fmt={} dim={} {}x{} mips={} exp_adj={} signs={}{}{}{} "
+            "swz=0x{:X} pitch={} mip_addr=0x{:05X} mip_min={} tiled={} packed={} stacked={} "
+            "-> {} host_fmt={}",
+            s ? "ps" : "vs", tb.fetch_constant, fetch.base_address << 12, uint32_t(fetch.format),
+            uint32_t(fetch.dimension), fetch.size_2d.width + 1, fetch.size_2d.height + 1,
+            fetch.mip_max_level, int32_t(fetch.exp_adjust), uint32_t(fetch.sign_x),
+            uint32_t(fetch.sign_y), uint32_t(fetch.sign_z), uint32_t(fetch.sign_w),
+            fetch.swizzle, uint32_t(fetch.pitch), uint32_t(fetch.mip_address),
+            uint32_t(fetch.mip_min_level), uint32_t(fetch.tiled), uint32_t(fetch.packed_mips),
+            uint32_t(fetch.stacked), h.is_valid ? "ok" : "INVALID", int(h.host_format_unsigned));
+        if (!h.is_valid) {
+          REXLOG_INFO("    raw type={} dwords={:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
+                      uint32_t(fetch.type), fetch.dword_0, fetch.dword_1, fetch.dword_2,
+                      fetch.dword_3, fetch.dword_4, fetch.dword_5);
+        }
+      }
       if (log_draw && s == 1 && !has_ps_tex0) {
         has_ps_tex0 = true;
         ps_tex0_fmt = uint32_t(fetch.format);
@@ -1119,18 +1143,31 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
             TextureManager::ReadFetchConstantFromD3DTexture(base, dest_texture);
         EndRenderingLocked();
         VkCommandBuffer cmd = slots_[current_slot_].cmd;
-        render_target_manager_->TransitionToTransferSrc(*src, cmd);
+        // EDRAM aliasing: an MSAA color surface whose EDRAM was last written through a 1x
+        // surface (SSX's 4x MSAA 560x292 view of the 1120x584 HDR scene) resolves from the
+        // 1x image, downsampling its 2x2 (4x) / 1x2 (2x) pixel blocks as the samples.
+        RenderTarget* copy_src = src;
+        if (!is_depth && src->samples != VK_SAMPLE_COUNT_1_BIT) {
+          if (RenderTarget* alias = render_target_manager_->FindNewerColorAlias(*src)) {
+            copy_src = alias;
+          }
+        }
+        render_target_manager_->TransitionToTransferSrc(*copy_src, cmd);
         TextureManager::ResolveCopyRequest req{};
         req.fetch = fetch;
         req.level = level;
         req.slice = slice;
-        req.src_image = src->image;
-        req.src_format = src->format;
-        req.src_aspect = src->aspect;
-        req.src_multisampled = src->samples != VK_SAMPLE_COUNT_1_BIT;
-        req.src_guest_width = src->guest_width;
-        req.src_guest_height = src->guest_height;
-        req.src_scale = {src->scale_x, src->scale_y};
+        req.src_image = copy_src->image;
+        req.src_format = copy_src->format;
+        req.src_aspect = copy_src->aspect;
+        req.src_multisampled = copy_src->samples != VK_SAMPLE_COUNT_1_BIT;
+        req.src_guest_width = copy_src->guest_width;
+        req.src_guest_height = copy_src->guest_height;
+        req.src_scale = {copy_src->scale_x, copy_src->scale_y};
+        if (copy_src != src) {
+          req.sample_scale = MsaaSampleScale(src->key.msaa);
+          req.sample_select = (flags >> 4) & 7u;
+        }
         req.guest_src_x = gx1;
         req.guest_src_y = gy1;
         req.guest_width = uint32_t(gx2 - gx1);
@@ -1138,18 +1175,38 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
         req.guest_dst_x = dx;
         req.guest_dst_y = dy;
         const bool ok = texture_manager_->RecordResolveCopy(req, cmd, open_submission_);
-        render_target_manager_->TransitionToAttachment(*src, cmd);
+        render_target_manager_->TransitionToAttachment(*copy_src, cmd);
         if (!ok) {
           ++stats_.resolves_failed;
+        }
+        const std::string& dump_dir = REXCVAR_GET(ssx_native_resolve_dump);
+        if (ok && !dump_dir.empty() && ShouldLogDrawsLocked()) {
+          // Debug readback: submit, wait, read the destination back, then reopen commands.
+          if (SubmitLocked()) {
+            submission_tracker_->AwaitSubmissionCompletion(
+                slots_[current_slot_].submission_index);
+            char name[64];
+            std::snprintf(name, sizeof(name), "f%05llu_r%03u_%s_%08X",
+                          static_cast<unsigned long long>(frame_index_), resolve_dump_seq_++,
+                          is_depth ? "DS" : "RT", dest_texture);
+            texture_manager_->DumpResolvedTexture(fetch, level, slice, dump_dir, name);
+          }
+          if (!BeginCommandsLocked()) {
+            return;
+          }
         }
         if (ShouldLogDrawsLocked() ||
             (!ok && warned_keys_.insert(0x400000000ull | flags).second)) {
           REXLOG_INFO(
               "resolve f{} flags=0x{:X} src={} {}x{} rect=({},{})-({},{}) dest=0x{:08X} {}x{} "
-              "fmt={} level={} slice={} -> {}",
+              "fmt={} level={} slice={} base=0x{:08X} pitch={} mip_addr=0x{:05X} mips={}-{} "
+              "{}-> {}",
               frame_index_, flags, is_depth ? "DS" : "RT", src->guest_width, src->guest_height,
               gx1, gy1, gx2, gy2, dest_texture, fetch.size_2d.width + 1, fetch.size_2d.height + 1,
-              uint32_t(fetch.format), level, slice, ok ? "ok" : "FAILED");
+              uint32_t(fetch.format), level, slice, fetch.base_address << 12,
+              uint32_t(fetch.pitch), uint32_t(fetch.mip_address), uint32_t(fetch.mip_min_level),
+              uint32_t(fetch.mip_max_level), copy_src != src ? "(1x EDRAM alias) " : "",
+              ok ? "ok" : "FAILED");
         }
       }
     }

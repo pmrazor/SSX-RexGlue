@@ -219,6 +219,12 @@ class TextureManager {
     uint32_t guest_height = 0;
     int32_t guest_dst_x = 0;
     int32_t guest_dst_y = 0;
+    // EDRAM alias downsample (RenderTargetManager::FindNewerColorAlias): the source image
+    // holds the guest rect's MSAA samples as sample_scale-times larger 1x pixels, and
+    // sample_select (RB_COPY_CONTROL copy_sample_select, D3DRESOLVE_FRAGMENT* >> 4) picks one
+    // sample (0-3) or averages them (4-6; pairs are approximated by the 4-sample average).
+    RtScale sample_scale{1u, 1u};
+    uint32_t sample_select = 6;
   };
 
   static const char* ResolveFailureReasonName(ResolveFailureReason reason) noexcept;
@@ -231,6 +237,13 @@ class TextureManager {
 
   void LogResolveSummary() const;
   void LogSummary() const;
+
+  // Debug (--ssx_native_resolve_dump): reads back `level` / `slice` of the resolve destination
+  // described by `fetch` (its resolve must have been submitted), logs per-channel float
+  // min/max/mean and writes a PNG (clamped to [0, 1], alpha forced opaque) into `dir`.
+  bool DumpResolvedTexture(const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
+                           uint32_t level, uint32_t slice, const std::filesystem::path& dir,
+                           const std::string& name);
 
  private:
   static constexpr uint32_t kGuestTextureSlotCount = 26;
@@ -331,6 +344,10 @@ class TextureManager {
   bool RecordUploadCommands(TextureEntry& entry, VkCommandBuffer cmd, uint64_t submission_index,
                             std::vector<size_t>& allocated_desc_sets_out);
 
+  // Copies `level` / `layer` / depth slice `z` (w x h host texels) of `entry` into the readback
+  // buffer and waits for it; copy_bytes_out is the number of valid bytes at readback_mapped_.
+  bool ReadbackEntryLevel(TextureEntry& entry, uint32_t level, uint32_t layer, int32_t z,
+                          uint32_t w, uint32_t h, size_t& copy_bytes_out);
   bool DumpTextureMip0ToPng(TextureEntry& entry, uint32_t host_swizzle);
 
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;

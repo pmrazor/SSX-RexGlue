@@ -23,6 +23,16 @@
 REXCVAR_DEFINE_INT32(ssx_native_draw_log_frames, 0, "SSX",
                      "Native renderer: log every draw / clear / resolve for the first N frames "
                      "that contain draws (0 = off).");
+REXCVAR_DEFINE_INT32(ssx_native_draw_log_start_seconds, 0, "SSX",
+                     "Native renderer: start the --ssx_native_draw_log_frames window at the first "
+                     "frame N seconds after the first guest swap (0 = from the first frame).");
+REXCVAR_DEFINE_INT32(ssx_native_draw_log_stride, 1, "SSX",
+                     "Native renderer: log every Nth frame of the draw-log window (the window "
+                     "covers ssx_native_draw_log_frames logged frames).");
+REXCVAR_DEFINE_STRING(ssx_native_resolve_dump, "", "SSX",
+                      "Native renderer debug: directory to dump every resolve destination as PNG "
+                      "(plus float min/max/mean in the log) during the draw-log window. Stalls "
+                      "the GPU after each resolve.");
 REXCVAR_DEFINE_BOOL(ssx_native_draws, true, "SSX",
                     "Native renderer: record guest draws (false = M0 behaviour, only the clear "
                     "color is presented).");
@@ -647,9 +657,11 @@ bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, RenderTarget* dep
   VkCommandBuffer cmd = slots_[current_slot_].cmd;
   if (color) {
     render_target_manager_->TransitionToAttachment(*color, cmd);
+    render_target_manager_->MarkWritten(*color);
   }
   if (depth) {
     render_target_manager_->TransitionToAttachment(*depth, cmd);
+    render_target_manager_->MarkWritten(*depth);
   }
   uint32_t width = UINT32_MAX, height = UINT32_MAX;
   for (RenderTarget* rt : {color, depth}) {
@@ -1249,6 +1261,22 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
   }
   if (frame_draws_) {
     ++frame_index_;
+  }
+  if (log_start_frame_ == UINT64_MAX) {
+    const int32_t log_start_seconds = REXCVAR_GET(ssx_native_draw_log_start_seconds);
+    const auto now = std::chrono::steady_clock::now();
+    if (!log_clock_started_) {
+      log_clock_start_ = now;
+      log_clock_started_ = true;
+    }
+    if (log_start_seconds <= 0) {
+      log_start_frame_ = 0;
+    } else if (now - log_clock_start_ >= std::chrono::seconds(log_start_seconds)) {
+      log_start_frame_ = frame_index_;
+      if (REXCVAR_GET(ssx_native_draw_log_frames) > 0) {
+        REXLOG_INFO("NativeRenderer: draw log window starts at frame {}", frame_index_);
+      }
+    }
   }
   frame_draws_ = 0;
   const uint64_t swaps = swap_count_.fetch_add(1, std::memory_order_relaxed) + 1;

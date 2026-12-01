@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -34,6 +35,9 @@
 #include "native_renderer/texture_manager.h"
 
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_frames);
+REXCVAR_DECLARE(int32_t, ssx_native_draw_log_start_seconds);
+REXCVAR_DECLARE(int32_t, ssx_native_draw_log_stride);
+REXCVAR_DECLARE(std::string, ssx_native_resolve_dump);
 REXCVAR_DECLARE(bool, ssx_native_draws);
 
 namespace ssx::native {
@@ -270,6 +274,11 @@ class NativeRenderer {
   DrawStats stats_;
   uint64_t frame_draws_ = 0;
   uint64_t frame_index_ = 0;
+  // Draw-log window start (--ssx_native_draw_log_start_seconds); UINT64_MAX until reached.
+  uint64_t log_start_frame_ = UINT64_MAX;
+  std::chrono::steady_clock::time_point log_clock_start_{};
+  bool log_clock_started_ = false;
+  uint32_t resolve_dump_seq_ = 0;
   std::unordered_set<uint64_t> warned_keys_;
 
   mutable std::mutex diag_mutex_;

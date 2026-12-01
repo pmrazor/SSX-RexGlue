@@ -2749,16 +2749,10 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
   return out;
 }
 
-bool TextureManager::DumpTextureMip0ToPng(TextureEntry& entry, uint32_t host_swizzle) {
-  if (!entry.supports_transfer_src || entry.image == VK_NULL_HANDLE || entry.key.base_page == 0u) {
-    return false;
-  }
-
-  const TextureKey& key = entry.key;
+bool TextureManager::ReadbackEntryLevel(TextureEntry& entry, uint32_t level, uint32_t layer,
+                                        int32_t z, uint32_t w, uint32_t h,
+                                        size_t& copy_bytes_out) {
   const VkFormat vk_fmt = entry.image_format;
-
-  const uint32_t w = key.GetWidth();
-  const uint32_t h = key.GetHeight();
   size_t copy_bytes = 0;
   switch (vk_fmt) {
     case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
@@ -2850,10 +2844,10 @@ bool TextureManager::DumpTextureMip0ToPng(TextureEntry& entry, uint32_t host_swi
   region.bufferRowLength = 0;
   region.bufferImageHeight = 0;
   region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-  region.imageSubresource.mipLevel = 0;
-  region.imageSubresource.baseArrayLayer = 0;
+  region.imageSubresource.mipLevel = level;
+  region.imageSubresource.baseArrayLayer = layer;
   region.imageSubresource.layerCount = 1;
-  region.imageOffset = {0, 0, 0};
+  region.imageOffset = {0, 0, z};
   region.imageExtent = {w, h, 1};
   dfn.vkCmdCopyImageToBuffer(slot.cmd, entry.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                              readback_buffer_, 1, &region);
@@ -2923,6 +2917,24 @@ bool TextureManager::DumpTextureMip0ToPng(TextureEntry& entry, uint32_t host_swi
     range.offset = 0;
     range.size = VK_WHOLE_SIZE;
     dfn.vkInvalidateMappedMemoryRanges(device, 1, &range);
+  }
+  copy_bytes_out = copy_bytes;
+  return true;
+}
+
+bool TextureManager::DumpTextureMip0ToPng(TextureEntry& entry, uint32_t host_swizzle) {
+  if (!entry.supports_transfer_src || entry.image == VK_NULL_HANDLE || entry.key.base_page == 0u) {
+    return false;
+  }
+
+  const TextureKey& key = entry.key;
+  const VkFormat vk_fmt = entry.image_format;
+
+  const uint32_t w = key.GetWidth();
+  const uint32_t h = key.GetHeight();
+  size_t copy_bytes = 0;
+  if (!ReadbackEntryLevel(entry, 0, 0, 0, w, h, copy_bytes)) {
+    return false;
   }
 
   const auto* raw = static_cast<const uint8_t*>(readback_mapped_);
@@ -3254,10 +3266,38 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
                 dst_w, dst_h);
   }
 
-  const HostRect2D host_src = ScaleGuestRectToHost(
-      req.guest_src_x, req.guest_src_y, req.guest_src_x + int32_t(copy_guest_w),
-      req.guest_src_y + int32_t(copy_guest_h), req.src_guest_width, req.src_guest_height,
-      req.src_scale);
+  const uint32_t sample_sx = std::max(req.sample_scale.x, 1u);
+  const uint32_t sample_sy = std::max(req.sample_scale.y, 1u);
+  const bool alias_downsample = sample_sx > 1u || sample_sy > 1u;
+  HostRect2D host_src = ScaleGuestRectToHost(
+      req.guest_src_x * int32_t(sample_sx), req.guest_src_y * int32_t(sample_sy),
+      (req.guest_src_x + int32_t(copy_guest_w)) * int32_t(sample_sx),
+      (req.guest_src_y + int32_t(copy_guest_h)) * int32_t(sample_sy), req.src_guest_width,
+      req.src_guest_height, req.src_scale);
+  VkFilter blit_filter = VK_FILTER_NEAREST;
+  if (alias_downsample) {
+    if (req.sample_select < 4u) {
+      // Single sample: a nearest blit from a source extent one texel short of 2:1 samples
+      // texel 2d of every 2-texel span (sample bit 0); offsetting by one texel samples 2d+1.
+      // 4x MSAA stores sample s at (s & 1, s >> 1) of its 2x2 block, 2x MSAA at (0, s & 1).
+      const uint32_t bit_x = sample_sx > 1u ? (req.sample_select & 1u) : 0u;
+      const uint32_t bit_y =
+          sample_sy > 1u ? (sample_sx > 1u ? (req.sample_select >> 1) & 1u
+                                           : req.sample_select & 1u)
+                         : 0u;
+      if (sample_sx > 1u && host_src.width > 1u) {
+        host_src.x += int32_t(bit_x);
+        host_src.width -= 1u;
+      }
+      if (sample_sy > 1u && host_src.height > 1u) {
+        host_src.y += int32_t(bit_y);
+        host_src.height -= 1u;
+      }
+    } else {
+      // Sample average: a linear 2:1 blit samples exactly between the two texels of a span.
+      blit_filter = VK_FILTER_LINEAR;
+    }
+  }
   const RtScale dst_scale = GetResolvedTextureScale(key);
   const uint32_t host_mip_w = std::max((dst_w * dst_scale.x) >> req.level, 1u);
   const uint32_t host_mip_h = std::max((dst_h * dst_scale.y) >> req.level, 1u);
@@ -3294,6 +3334,11 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
       if ((src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
           (dst_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
         mode = Mode::kBlit;
+        if (blit_filter == VK_FILTER_LINEAR &&
+            !(src_props.optimalTilingFeatures &
+              VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
+          blit_filter = VK_FILTER_NEAREST;
+        }
       }
     }
   } else if (src_is_depth && !req.src_multisampled && same_host_extent &&
@@ -3420,7 +3465,7 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
                                 host_dst.y + int32_t(host_dst.height), dst_z + 1};
         ExtraVk().vkCmdBlitImage(cmd, req.src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                  entry->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
-                                 VK_FILTER_NEAREST);
+                                 blit_filter);
         break;
       }
       default:
@@ -3444,6 +3489,147 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
   entry->last_usage_submission = submission;
   ++resolve_copies_;
   return true;
+}
+
+namespace {
+
+// Decodes a readback of the host formats used by color/depth resolve destinations into float
+// RGBA (missing channels are 0, alpha 1). Returns false for unsupported formats.
+bool DecodeReadbackToFloat4(VkFormat format, size_t pixel_count, const uint8_t* src,
+                            size_t src_bytes, std::vector<float>& out) {
+  out.assign(pixel_count * 4u, 0.0f);
+  auto px = [&](size_t i, uint32_t c) -> float& { return out[i * 4u + c]; };
+  for (size_t i = 0; i < pixel_count; ++i) {
+    px(i, 3) = 1.0f;
+    switch (format) {
+      case VK_FORMAT_R8G8B8A8_UNORM:
+        if (src_bytes < pixel_count * 4u) return false;
+        for (uint32_t c = 0; c < 4; ++c) px(i, c) = src[i * 4u + c] / 255.0f;
+        break;
+      case VK_FORMAT_A2B10G10R10_UNORM_PACK32: {
+        if (src_bytes < pixel_count * 4u) return false;
+        const uint32_t v = ReadLe32(&src[i * 4u]);
+        for (uint32_t c = 0; c < 3; ++c) px(i, c) = ((v >> (10 * c)) & 0x3FFu) / 1023.0f;
+        px(i, 3) = (v >> 30) / 3.0f;
+        break;
+      }
+      case VK_FORMAT_R8_UNORM:
+        if (src_bytes < pixel_count) return false;
+        px(i, 0) = src[i] / 255.0f;
+        break;
+      case VK_FORMAT_R8G8_UNORM:
+        if (src_bytes < pixel_count * 2u) return false;
+        for (uint32_t c = 0; c < 2; ++c) px(i, c) = src[i * 2u + c] / 255.0f;
+        break;
+      case VK_FORMAT_R16_SFLOAT:
+        if (src_bytes < pixel_count * 2u) return false;
+        px(i, 0) = IeeeHalfToFloat(ReadLe16(&src[i * 2u]));
+        break;
+      case VK_FORMAT_R16G16_SFLOAT:
+        if (src_bytes < pixel_count * 4u) return false;
+        for (uint32_t c = 0; c < 2; ++c) {
+          px(i, c) = IeeeHalfToFloat(ReadLe16(&src[i * 4u + c * 2]));
+        }
+        break;
+      case VK_FORMAT_R16G16B16A16_SFLOAT:
+        if (src_bytes < pixel_count * 8u) return false;
+        for (uint32_t c = 0; c < 4; ++c) {
+          px(i, c) = IeeeHalfToFloat(ReadLe16(&src[i * 8u + c * 2]));
+        }
+        break;
+      case VK_FORMAT_R16G16B16A16_SNORM:
+        if (src_bytes < pixel_count * 8u) return false;
+        for (uint32_t c = 0; c < 4; ++c) {
+          px(i, c) = std::max(-1.0f, int16_t(ReadLe16(&src[i * 8u + c * 2])) / 32767.0f);
+        }
+        break;
+      case VK_FORMAT_R32_SFLOAT:
+        if (src_bytes < pixel_count * 4u) return false;
+        px(i, 0) = std::bit_cast<float>(ReadLe32(&src[i * 4u]));
+        break;
+      case VK_FORMAT_R32G32_SFLOAT:
+        if (src_bytes < pixel_count * 8u) return false;
+        for (uint32_t c = 0; c < 2; ++c) {
+          px(i, c) = std::bit_cast<float>(ReadLe32(&src[i * 8u + c * 4]));
+        }
+        break;
+      case VK_FORMAT_R32G32B32A32_SFLOAT:
+        if (src_bytes < pixel_count * 16u) return false;
+        for (uint32_t c = 0; c < 4; ++c) {
+          px(i, c) = std::bit_cast<float>(ReadLe32(&src[i * 16u + c * 4]));
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool TextureManager::DumpResolvedTexture(const xenos::xe_gpu_texture_fetch_t& fetch,
+                                         uint32_t level, uint32_t slice,
+                                         const std::filesystem::path& dir,
+                                         const std::string& name) {
+  TextureKey key;
+  uint8_t signs = 0;
+  if (!initialized_ || !BuildTextureKey(fetch, key, signs)) {
+    return false;
+  }
+  auto it = textures_.find(key);
+  if (it == textures_.end()) {
+    return false;
+  }
+  TextureEntry& entry = it->second;
+  if (!entry.supports_transfer_src || entry.image == VK_NULL_HANDLE || level > key.mip_max_level) {
+    return false;
+  }
+  const RtScale scale = GetResolvedTextureScale(key);
+  const uint32_t w = std::max((key.GetWidth() * scale.x) >> level, 1u);
+  const uint32_t h = std::max((key.GetHeight() * scale.y) >> level, 1u);
+  const bool is_3d = key.dimension == xenos::DataDimension::k3D;
+  size_t copy_bytes = 0;
+  if (!ReadbackEntryLevel(entry, level, is_3d ? 0u : slice, is_3d ? int32_t(slice) : 0, w, h,
+                          copy_bytes)) {
+    return false;
+  }
+  const auto* raw = static_cast<const uint8_t*>(readback_mapped_);
+  const size_t pixel_count = size_t(w) * size_t(h);
+  std::vector<float> rgba_f;
+  if (!DecodeReadbackToFloat4(entry.image_format, pixel_count, raw, copy_bytes, rgba_f)) {
+    REXLOG_INFO("resolve-dump {}: unsupported host format {}", name, int(entry.image_format));
+    return false;
+  }
+  float mn[4], mx[4];
+  double sum[4] = {};
+  for (uint32_t c = 0; c < 4; ++c) {
+    mn[c] = INFINITY;
+    mx[c] = -INFINITY;
+  }
+  std::vector<uint8_t> rgba8(pixel_count * 4u);
+  for (size_t i = 0; i < pixel_count; ++i) {
+    for (uint32_t c = 0; c < 4; ++c) {
+      const float v = rgba_f[i * 4u + c];
+      mn[c] = std::min(mn[c], v);
+      mx[c] = std::max(mx[c], v);
+      sum[c] += v;
+      rgba8[i * 4u + c] = FloatToU8(c == 3 ? 1.0f : v);
+    }
+  }
+  const double inv = 1.0 / double(pixel_count);
+  const char* fmt_name = FormatInfo::Get(key.format)->name;
+  REXLOG_INFO(
+      "resolve-dump {} fmt={} host={} {}x{} level={} slice={} min=({:.4f},{:.4f},{:.4f},{:.4f}) "
+      "max=({:.4f},{:.4f},{:.4f},{:.4f}) mean=({:.4f},{:.4f},{:.4f},{:.4f})",
+      name, fmt_name, int(entry.image_format), w, h, level, slice, mn[0], mn[1], mn[2], mn[3],
+      mx[0], mx[1], mx[2], mx[3], sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv);
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  char fname[256];
+  std::snprintf(fname, sizeof(fname), "%s_%s_%ux%u_l%u.png", name.c_str(),
+                SanitizeFilenameToken(fmt_name).c_str(), w, h, level);
+  return WriteRgba8Png(dir / fname, w, h, rgba8.data());
 }
 
 void TextureManager::LogResolveSummary() const {

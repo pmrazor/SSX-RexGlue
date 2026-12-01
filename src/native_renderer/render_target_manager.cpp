@@ -131,6 +131,25 @@ RenderTarget* RenderTargetManager::GetOrCreate(const RenderTargetKey& key, VkCom
   return out;
 }
 
+RenderTarget* RenderTargetManager::FindNewerColorAlias(const RenderTarget& rt) const {
+  if (rt.key.is_depth || rt.key.msaa == uint32_t(xenos::MsaaSamples::k1X)) {
+    return nullptr;
+  }
+  const RtScale sample_scale = MsaaSampleScale(rt.key.msaa);
+  RenderTarget* best = nullptr;
+  for (const auto& [key, candidate] : targets_) {
+    if (candidate.get() == &rt || key.is_depth || key.msaa != uint32_t(xenos::MsaaSamples::k1X) ||
+        key.edram_base != rt.key.edram_base || key.format != rt.key.format ||
+        key.pitch != rt.key.pitch * sample_scale.x || candidate->write_seq <= rt.write_seq) {
+      continue;
+    }
+    if (!best || candidate->write_seq > best->write_seq) {
+      best = candidate.get();
+    }
+  }
+  return best;
+}
+
 void RenderTargetManager::TransitionToAttachment(RenderTarget& rt, VkCommandBuffer cmd) {
   const VkImageLayout target = rt.key.is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                                : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
