@@ -1,0 +1,38 @@
+# m2_checkpoints.txt - deterministic menu checkpoints for native vs xenos comparison.
+#
+#   tools\run_ssx_auto.ps1 -Script tools\scripts\m2_checkpoints.txt -Seconds 150 -OutDir <dir>
+#   tools\compare_shots.ps1 -Reference <xenos dir> -Test <native dir>
+#
+# Path (fresh profile): title -> START -> autosave notice (A) -> online notice (A)
+# -> SSX HOME globe -> World Tour tutorial pages -> intro cutscene (in-engine 3D).
+# Waits are generous so each checkpoint is taken on a settled screen.
+
+wait 20
+press START
+wait 3
+press A
+wait 24
+# Online-features notice -> SSX HOME (3D globe menu)
+press A
+wait 8
+shot globe
+wait 4
+shot globe_late
+
+# World Tour -> tutorial page 1 (rider lineup)
+press A
+wait 6
+shot wt_tutorial1
+press A
+wait 6
+shot wt_tutorial2
+
+# Last tutorial page -> intro cutscene (in-engine 3D)
+press A
+wait 5
+shot cutscene_05
+wait 5
+shot cutscene_10
+wait 5
+shot cutscene_15
+end

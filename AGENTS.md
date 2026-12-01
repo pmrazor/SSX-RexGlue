@@ -37,7 +37,7 @@
 | `src/fps_overlay.h`, `src/frame_stats.h` | ImGui FPS overlay and the guest frame stats it displays |
 | `src/crash_handler.cpp` | Windows crash reporting to `ssx_crash.txt` |
 | `docs/native-renderer.md` | Design document for the native Vulkan D3D9 HLE renderer (architecture, hooks, resources, milestones) |
-| `tools/` | `run_ssx_auto.ps1` (automated keyboard-driven run with screenshots), `compare_shots.ps1` (screenshot SSIM/diff comparison of two runs), `xexdump/` (XEX image dumper), `find_missing_funcs.py`, `build_datarefs.py`, `check_gotos.py`, scanner outputs (`missing*.txt`, `pruned.txt`) |
+| `tools/` | `run_ssx_auto.ps1` (automated keyboard/scripted-input run with periodic and checkpoint screenshots), `tools/scripts/` (example input scripts), `compare_shots.ps1` (screenshot SSIM/diff comparison of two runs), `xexdump/` (XEX image dumper), `find_missing_funcs.py`, `build_datarefs.py`, `check_gotos.py`, scanner outputs (`missing*.txt`, `pruned.txt`) |
 | `patches/rexglue-sdk-ssx-fixes.patch` | SDK fixes, git-format-patch series (14 commits), apply with `git am` |
 | `scripts/` | Launchers: `play_1x_120fps.bat/.sh`, `play_qhd.bat` |
 | `game/` | Extracted game files (copyrighted, gitignored) |
@@ -84,8 +84,10 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_texture_watch`,
   `--ssx_native_texture_stats`, `--ssx_native_vs_patch_test`.
 - `tools/compare_shots.ps1 -Reference <xenos shots dir> -Test <native shots dir>` pairs
-  `shot_NNNNs.png` by timestamp (±`-MaxSkew` s), prints SSIM / mean abs diff / R-B-swap hint per
-  pair, writes `report.csv`, diff and side-by-side PNGs to `<Test>\compare`; exit 1 if any SSIM < `-Threshold`.
+  `cp_<name>.png` checkpoints by exact file name first, then `shot_NNNNs.png` by timestamp
+  (±`-MaxSkew` s), prints SSIM / mean abs diff / R-B-swap hint per pair (`Kind` =
+  checkpoint/time), writes `report.csv`, diff and side-by-side PNGs to `<Test>\compare`;
+  exit 1 if any SSIM < `-Threshold`.
 - Crash reports go to `ssx_crash.txt` next to the exe. Symbolize offsets with
   `llvm-symbolizer --obj=<exe or dll> --relative-address 0x...`. On Windows the ssx
   Release build emits `ssx.pdb` (`-gline-tables-only -gcodeview` + `/DEBUG` on the `ssx`
@@ -95,12 +97,53 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
 
 ### Automated runs
 
-- `tools/run_ssx_auto.ps1` launches ssx, presses START/A with scan-code keys
-  (`--mnk_mode`), takes client-area PNGs (`shot_NNNNs.png`), closes via WM_CLOSE
+- `tools/run_ssx_auto.ps1` launches ssx, drives it with scan-code keys
+  (`--mnk_mode=true`), takes client-area PNGs (`shot_NNNNs.png`), closes via WM_CLOSE
   (kill after 20 s), and reports the exit code and any new `ssx_crash.txt`.
   Defaults: `-Exe` = repo `out/build/win-amd64-release/ssx.exe`, `-GameRoot` = repo `game`,
   `-OutDir` = `%TEMP%\ssx_run\<timestamp>`. Use `-ExtraArgs` for extra flags.
-- Example: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Seconds 60 -ExtraArgs "--ssx_renderer=native"`
+- Auto-press mode (default): alternates START and A every ~1.5 s; `-MenuSeconds N`
+  switches to A only after N seconds (START pauses a race).
+- Scripted mode: `-Script <file>` executes a plain-text step list and disables the
+  `-MenuSeconds` auto-presses; `-ScreenshotEvery` still takes periodic shots and
+  `-Seconds` remains an overall cap. One step per line, blank lines and `#` comments
+  are ignored (trailing comments too):
+  - `wait <seconds>` - float.
+  - `press <button> [count] [interval_s]` - `count` defaults to 1, `interval_s` to 0.5 s.
+  - `hold <button> <seconds>` - key down for the duration, then up.
+  - `shot <name>` - writes `<OutDir>\cp_<name>.png` (name: letters, digits, `_ - .`).
+  - `end` - close the game; remaining steps are skipped.
+  Every executed step is appended to `<OutDir>\script_log.txt` with a wall-clock
+  timestamp and elapsed run time. Example: `tools/scripts/menu_tour.txt`.
+- Buttons: `A B X Y START BACK LB RB LT RT LS RS` (stick presses), `UP DOWN LEFT RIGHT`
+  (D-pad), `LUP LDOWN LLEFT LRIGHT` (left stick), `RUP RDOWN RLEFT RRIGHT` (right stick);
+  aliases `L3`/`R3` and `DPAD_UP`/`DPAD_DOWN`/`DPAD_LEFT`/`DPAD_RIGHT`.
+- `--mnk_mode` mapping (defaults from SDK `src/input/mnk/mnk_input_driver.cpp`;
+  `keybind_*` cvars can override them, but the script sends the physical scan codes
+  below, so keep the defaults). Modifier matching is exact: D-pad is `Shift+Arrow`,
+  bare arrows are the right stick.
+
+  | Gamepad | SDK default keys | Script sends |
+  |---|---|---|
+  | A | Semicolon, Space | Space (0x39) |
+  | B | Quote, Backspace | Backspace (0x0E) |
+  | X | L | L (0x26) |
+  | Y | P | P (0x19) |
+  | START | X, Return | Return (0x1C) |
+  | BACK | Z, Tab | Tab (0x0F) |
+  | LB / RB | 1 / 3 | 1 (0x02) / 3 (0x04) |
+  | LT / RT | Q,I / E,O | Q (0x10) / E (0x12) |
+  | LS / RS press | F / K | F (0x21) / K (0x25) |
+  | D-pad up/down/left/right | Shift+Up/Down/Left/Right | Shift (0x2A) + arrow (0x48/0x50/0x4B/0x4D, extended) |
+  | Left stick up/down/left/right | W/S/A/D | W (0x11) / S (0x1F) / A (0x1E) / D (0x20) |
+  | Right stick up/down/left/right | Up/Down/Left/Right | arrows (extended) |
+  | GUIDE | unbound | not scriptable |
+
+  `mnk_mouse` is off by default, so the right stick is keyboard-only; mouse look is opt-in.
+  Scan codes are positional, so the script's choices assume a US keyboard layout
+  (Space/Return/Tab/Backspace are layout-stable; letters and digits are not).
+- Example (auto): `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Seconds 60 -ExtraArgs "--ssx_renderer=native"`
+- Example (scripted checkpoints): `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Script tools\scripts\menu_tour.txt -ScreenshotEvery 0 -ExtraArgs "--ssx_renderer=native"`
 - The game window (class `SDL_app`) must be able to take foreground focus; keep the desktop idle while it runs.
 
 ## Conventions

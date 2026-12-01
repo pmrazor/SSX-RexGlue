@@ -1,14 +1,28 @@
 <#
 .SYNOPSIS
-  Launches the SSX recompiled game (ssx.exe), drives the title screen into a
-  race with keyboard presses (--mnk_mode), optionally takes client-area
-  screenshots, then closes it gracefully (WM_CLOSE, kill after 20 s) so the
-  diagnostic trace gets written. Prints a run summary and reports whether a
-  NEW ssx_crash.txt appeared next to the exe.
+  Launches the SSX recompiled game (ssx.exe), drives it with keyboard presses
+  (--mnk_mode), optionally takes client-area screenshots, then closes it
+  gracefully (WM_CLOSE, kill after 20 s) so the diagnostic trace gets written.
+  Prints a run summary and reports whether a NEW ssx_crash.txt appeared next to
+  the exe.
 
-  Keybinds (rexglue-sdk src/input/mnk/mnk_input_driver.cpp):
-    START = X or Return          -> sends Return (scan 0x1C)
-    A     = Semicolon or Space   -> sends Space  (scan 0x39)
+  Two driving modes:
+    default        alternate START and A every ~1.5 s (race boot automation)
+    -Script <f>    execute a plain-text input script (menus, checkpoints)
+
+  Keybinds (rexglue-sdk src/input/mnk/mnk_input_driver.cpp, default cvars).
+  The script sends physical scan codes, so game bindings must stay at their
+  defaults; the scan-code choices assume a US keyboard layout (Space, Return,
+  Tab and Backspace are layout-stable, letters and digits are not):
+    A = Semicolon/Space       START = X/Return      BACK = Z/Tab
+    B = Quote/Backspace       X = L                 Y = P
+    LB = 1                    RB = 3                LT = Q/I    RT = E/O
+    LS press = F              RS press = K
+    D-pad = Shift+Arrows      left stick = W/S/A/D
+    right stick = bare Arrows (mnk_mouse is off by default)
+  A script can use the gamepad names A B X Y START BACK LB RB LT RT LS RS,
+  UP DOWN LEFT RIGHT (D-pad), LUP LDOWN LLEFT LRIGHT, RUP RDOWN RLEFT RRIGHT;
+  the full name -> scan-code chord table is $KeyMap below.
 
   The game window (class SDL_app) must be able to take foreground focus.
   If another app holds focus with "foreground lock" enabled, key presses will
@@ -36,6 +50,19 @@
 .PARAMETER MenuSeconds
   If > 0, after this many seconds only "A" is pressed, never START
   (START pauses the race). Default 0 = alternate START and A.
+  Ignored when -Script is used.
+
+.PARAMETER Script
+  Path to a scripted-input file. One step per line, blank lines and '#' comments
+  ignored; see tools/scripts/menu_tour.txt for an example. Steps:
+    wait <seconds>
+    press <button> [count] [interval_s]
+    hold <button> <seconds>
+    shot <name>          -> <OutDir>\cp_<name>.png
+    end                  -> close the game
+  With -Script, the -MenuSeconds auto-presses are disabled (periodic
+  -ScreenshotEvery shots still happen and -Seconds remains an overall cap).
+  Every executed step is appended to <OutDir>\script_log.txt.
 
 .EXAMPLE
   # xenos reference run, 4 minutes, screenshot every 30 s
@@ -46,8 +73,12 @@
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Seconds 60 -ScreenshotEvery 15 -ExtraArgs "--ssx_renderer=native"
 
 .EXAMPLE
+  # scripted menu tour with checkpoint screenshots
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Script tools\scripts\menu_tour.txt -ScreenshotEvery 0 -ExtraArgs "--ssx_renderer=native"
+
+.EXAMPLE
   # D3D trace run with a custom exe
-  powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Exe D:\builds\ssx.exe -ExtraArgs "--ssx_d3d_trace=true" -Seconds 240
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Exe ..\builds\ssx.exe -ExtraArgs "--ssx_d3d_trace=true" -Seconds 240
 #>
 param(
     [string]$Exe = (Join-Path (Split-Path -Parent $PSScriptRoot) "out\build\win-amd64-release\ssx.exe"),
@@ -56,10 +87,70 @@ param(
     [string]$ExtraArgs = "",
     [int]$Seconds = 240,
     [int]$ScreenshotEvery = 30,
-    [int]$MenuSeconds = 0
+    [int]$MenuSeconds = 0,
+    [string]$Script = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+# ---------------------------------------------------------------------------
+# Keyboard -> gamepad mapping (rexglue-sdk src/input/mnk/mnk_input_driver.cpp,
+# default keybind_* cvars). Each value is a chord: Vk is informational, Scan is
+# the set-1 scan code sent with KEYEVENTF_SCANCODE, Ext marks the extended
+# (arrow/Delete) scan-code block. A chord's keys are pressed in array order and
+# released in reverse order, which is required for "Shift+Up" style binds.
+#
+# Gamepad   Default keys       Script sends
+# A         Semicolon, Space   Space      (scan 0x39)
+# B         Quote, Backspace   Backspace  (scan 0x0E)
+# X         L                 L          (scan 0x26)
+# Y         P                 P          (scan 0x19)
+# START     X, Return          Return     (scan 0x1C)
+# BACK      Z, Tab             Tab        (scan 0x0F)
+# LB        1                 1          (scan 0x02)
+# RB        3                 3          (scan 0x04)
+# LT        Q, I               Q          (scan 0x10)
+# RT        E, O               E          (scan 0x12)
+# LS press  F                 F          (scan 0x21)
+# RS press  K                 K          (scan 0x25)
+# D-pad     Shift+Arrows      Shift + arrow (extended)
+# L stick   W/S/A/D           W/S/A/D
+# R stick   Up/Down/Left/Right bare arrows (extended); mnk_mouse is off by default
+# GUIDE     unbound (not scriptable)
+# ---------------------------------------------------------------------------
+$KeyMap = [ordered]@{
+    'A'      = @(@{ Vk = 0x20; Scan = 0x39 })                                    # Space
+    'B'      = @(@{ Vk = 0x08; Scan = 0x0E })                                    # Backspace
+    'X'      = @(@{ Vk = 0x4C; Scan = 0x26 })                                    # L
+    'Y'      = @(@{ Vk = 0x50; Scan = 0x19 })                                    # P
+    'START'  = @(@{ Vk = 0x0D; Scan = 0x1C })                                    # Return
+    'BACK'   = @(@{ Vk = 0x09; Scan = 0x0F })                                    # Tab
+    'LB'     = @(@{ Vk = 0x31; Scan = 0x02 })                                    # 1
+    'RB'     = @(@{ Vk = 0x33; Scan = 0x04 })                                    # 3
+    'LT'     = @(@{ Vk = 0x51; Scan = 0x10 })                                    # Q
+    'RT'     = @(@{ Vk = 0x45; Scan = 0x12 })                                    # E
+    'LS'     = @(@{ Vk = 0x46; Scan = 0x21 })                                    # F
+    'RS'     = @(@{ Vk = 0x4B; Scan = 0x25 })                                    # K
+    'UP'     = @(@{ Vk = 0x10; Scan = 0x2A }, @{ Vk = 0x26; Scan = 0x48; Ext = $true })
+    'DOWN'   = @(@{ Vk = 0x10; Scan = 0x2A }, @{ Vk = 0x28; Scan = 0x50; Ext = $true })
+    'LEFT'   = @(@{ Vk = 0x10; Scan = 0x2A }, @{ Vk = 0x25; Scan = 0x4B; Ext = $true })
+    'RIGHT'  = @(@{ Vk = 0x10; Scan = 0x2A }, @{ Vk = 0x27; Scan = 0x4D; Ext = $true })
+    'LUP'    = @(@{ Vk = 0x57; Scan = 0x11 })                                    # W
+    'LDOWN'  = @(@{ Vk = 0x53; Scan = 0x1F })                                    # S
+    'LLEFT'  = @(@{ Vk = 0x41; Scan = 0x1E })                                    # A
+    'LRIGHT' = @(@{ Vk = 0x44; Scan = 0x20 })                                    # D
+    'RUP'    = @(@{ Vk = 0x26; Scan = 0x48; Ext = $true })                       # Up
+    'RDOWN'  = @(@{ Vk = 0x28; Scan = 0x50; Ext = $true })                       # Down
+    'RLEFT'  = @(@{ Vk = 0x25; Scan = 0x4B; Ext = $true })                       # Left
+    'RRIGHT' = @(@{ Vk = 0x27; Scan = 0x4D; Ext = $true })                       # Right
+}
+# Aliases (same chord arrays).
+$KeyMap['L3']       = $KeyMap['LS']
+$KeyMap['R3']       = $KeyMap['RS']
+$KeyMap['DPAD_UP']    = $KeyMap['UP']
+$KeyMap['DPAD_DOWN']  = $KeyMap['DOWN']
+$KeyMap['DPAD_LEFT']  = $KeyMap['LEFT']
+$KeyMap['DPAD_RIGHT'] = $KeyMap['RIGHT']
 
 if (-not [Environment]::Is64BitProcess) {
     throw "Use 64-bit Windows PowerShell (C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe)."
@@ -112,6 +203,7 @@ namespace SsxAuto {
 
     public static class Native {
         public const uint INPUT_KEYBOARD = 1;
+        public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         public const uint KEYEVENTF_KEYUP = 0x0002;
         public const uint KEYEVENTF_SCANCODE = 0x0008;
         public const uint WM_CLOSE = 0x0010;
@@ -176,17 +268,31 @@ namespace SsxAuto {
             return GetForegroundWindow() == target;
         }
 
-        // Hardware-style key press via scan code: down, hold, up.
-        public static void Key(ushort vk, ushort scan, int holdMs) {
+        // Hardware-style key down via scan code. extended must match the key
+        // (arrows use the extended scan-code block).
+        public static void KeyDown(ushort vk, ushort scan, bool extended) {
             INPUT[] inp = new INPUT[1];
             inp[0].type = INPUT_KEYBOARD;
             inp[0].ki.wVk = vk;
             inp[0].ki.wScan = scan;
-            inp[0].ki.dwFlags = KEYEVENTF_SCANCODE;
+            inp[0].ki.dwFlags = KEYEVENTF_SCANCODE | (extended ? KEYEVENTF_EXTENDEDKEY : 0u);
             SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        public static void KeyUp(ushort vk, ushort scan, bool extended) {
+            INPUT[] inp = new INPUT[1];
+            inp[0].type = INPUT_KEYBOARD;
+            inp[0].ki.wVk = vk;
+            inp[0].ki.wScan = scan;
+            inp[0].ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP | (extended ? KEYEVENTF_EXTENDEDKEY : 0u);
+            SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        // Single hardware-style key press: down, hold, up.
+        public static void Key(ushort vk, ushort scan, int holdMs) {
+            KeyDown(vk, scan, false);
             Thread.Sleep(holdMs);
-            inp[0].ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
-            SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+            KeyUp(vk, scan, false);
         }
     }
 }
@@ -205,7 +311,7 @@ function Save-ClientShot {
     [void][SsxAuto.Native]::ClientToScreen($Handle, [ref]$pt)
     $w = $rect.Right - $rect.Left
     $h = $rect.Bottom - $rect.Top
-    if ($w -le 0 -or $h -le 0) { Write-Host "  screenshot skipped (client size ${w}x${h})"; return }
+    if ($w -le 0 -or $h -le 0) { Write-Host "  screenshot skipped (client size ${w}x${h})"; return $false }
     $bmp = New-Object System.Drawing.Bitmap -ArgumentList $w, $h
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     try {
@@ -215,15 +321,201 @@ function Save-ClientShot {
         $g.Dispose()
         $bmp.Dispose()
     }
+    return $true
 }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-# Keybind targets: START -> Return, A -> Space (see header).
+# Keybind targets for the default auto-press mode: START -> Return, A -> Space.
 $Presses = @(
     @{ Name = "START"; Vk = [uint16]0x0D; Scan = [uint16]0x1C },
     @{ Name = "A";     Vk = [uint16]0x20; Scan = [uint16]0x39 }
 )
+
+function ConvertTo-ScriptSeconds {
+    param([string]$Text, [int]$Line)
+    $v = 0.0
+    $ok = [double]::TryParse($Text, [System.Globalization.NumberStyles]::Float,
+                             [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)
+    if (-not $ok -or [double]::IsNaN($v) -or [double]::IsInfinity($v) -or $v -lt 0.0) {
+        throw "script line ${Line}: invalid duration '$Text' (expected non-negative seconds)"
+    }
+    return $v
+}
+
+# Parses the step file into objects. Throws with a line number on bad input.
+function Read-InputScript {
+    param([string]$Path)
+    $steps = New-Object System.Collections.ArrayList
+    $lineNo = 0
+    foreach ($raw in (Get-Content -LiteralPath $Path)) {
+        $lineNo++
+        $line = $raw
+        $hash = $line.IndexOf('#')
+        if ($hash -ge 0) { $line = $line.Substring(0, $hash) }
+        $line = $line.Trim()
+        if (-not $line) { continue }
+        $tok = @($line -split '\s+')
+        $cmd = $tok[0].ToLowerInvariant()
+        switch ($cmd) {
+            'wait' {
+                if ($tok.Count -ne 2) { throw "script line ${lineNo}: expected 'wait <seconds>'" }
+                [void]$steps.Add([pscustomobject]@{
+                    Cmd = 'wait'; Seconds = (ConvertTo-ScriptSeconds $tok[1] $lineNo); Text = $line; Line = $lineNo })
+            }
+            'press' {
+                if ($tok.Count -lt 2 -or $tok.Count -gt 4) {
+                    throw "script line ${lineNo}: expected 'press <button> [count] [interval_s]'"
+                }
+                $btn = $tok[1].ToUpperInvariant()
+                if (-not $KeyMap.Contains($btn)) {
+                    throw "script line ${lineNo}: unknown button '$($tok[1])' (try A B X Y START BACK UP DOWN LEFT RIGHT LB RB LT RT LS RS)"
+                }
+                $count = 1
+                if ($tok.Count -ge 3) {
+                    $n = 0
+                    if (-not [int]::TryParse($tok[2], [ref]$n) -or $n -lt 1) {
+                        throw "script line ${lineNo}: invalid press count '$($tok[2])'"
+                    }
+                    $count = $n
+                }
+                $interval = 0.5
+                if ($tok.Count -ge 4) { $interval = (ConvertTo-ScriptSeconds $tok[3] $lineNo) }
+                [void]$steps.Add([pscustomobject]@{
+                    Cmd = 'press'; Button = $btn; Count = $count; Interval = $interval; Text = $line; Line = $lineNo })
+            }
+            'hold' {
+                if ($tok.Count -ne 3) { throw "script line ${lineNo}: expected 'hold <button> <seconds>'" }
+                $btn = $tok[1].ToUpperInvariant()
+                if (-not $KeyMap.Contains($btn)) {
+                    throw "script line ${lineNo}: unknown button '$($tok[1])'"
+                }
+                [void]$steps.Add([pscustomobject]@{
+                    Cmd = 'hold'; Button = $btn; Seconds = (ConvertTo-ScriptSeconds $tok[2] $lineNo); Text = $line; Line = $lineNo })
+            }
+            'shot' {
+                if ($tok.Count -ne 2) { throw "script line ${lineNo}: expected 'shot <name>'" }
+                $shotName = $tok[1]
+                if ($shotName -notmatch '^[A-Za-z0-9_.-]+$' -or $shotName -match '^\.+$') {
+                    throw "script line ${lineNo}: invalid checkpoint name '$shotName' (use letters, digits, '_', '-', '.')"
+                }
+                [void]$steps.Add([pscustomobject]@{
+                    Cmd = 'shot'; Name = $shotName; Text = $line; Line = $lineNo })
+            }
+            'end' {
+                if ($tok.Count -ne 1) { throw "script line ${lineNo}: 'end' takes no arguments" }
+                [void]$steps.Add([pscustomobject]@{ Cmd = 'end'; Text = $line; Line = $lineNo })
+            }
+            default {
+                throw "script line ${lineNo}: unknown command '$($tok[0])' (wait, press, hold, shot, end)"
+            }
+        }
+    }
+    return ,$steps
+}
+
+function Write-ScriptLog {
+    param([string]$Message)
+    if (-not $script:ScriptLogPath) { return }
+    Add-Content -LiteralPath $script:ScriptLogPath -Encoding UTF8 `
+        -Value ("[{0:yyyy-MM-dd HH:mm:ss.fff}] {1}" -f (Get-Date), $Message)
+}
+
+function Save-PeriodicShot {
+    if ($script:ScreenshotEvery -le 0) { return }
+    $t = ((Get-Date) - $script:LoopStart).TotalSeconds
+    if ($t -lt $script:NextShot) { return }
+    $path = Join-Path $script:OutDir ("shot_{0:D4}s.png" -f [int]$t)
+    try {
+        if (Save-ClientShot -Handle $script:Hwnd -Path $path) {
+            $script:ShotCount++
+            Write-Host ("  [{0,7:N1}s] shot {1}" -f $t, (Split-Path -Leaf $path))
+        }
+    } catch {
+        Write-Host "  screenshot failed: $($_.Exception.Message)"
+    }
+    # Skip slots missed while capturing so a slow grab does not burst.
+    while ($script:NextShot -le $t) { $script:NextShot += $script:ScreenshotEvery }
+}
+
+# Sleeps in short slices so periodic screenshots, process exit and the -Seconds
+# cap are still honoured during scripted waits/holds. Returns $false if the wait
+# was cut short (process exited or session cap reached).
+function Wait-Slice {
+    param([double]$Duration)
+    $deadline = (Get-Date).AddSeconds($Duration)
+    while ($true) {
+        if ($script:Proc.HasExited) { return $false }
+        $now = Get-Date
+        if (($now - $script:LoopStart).TotalSeconds -ge $script:Seconds) { return $false }
+        Save-PeriodicShot
+        $ms = [int][Math]::Ceiling(($deadline - $now).TotalMilliseconds)
+        if ($ms -le 0) { return $true }
+        Start-Sleep -Milliseconds ([int][Math]::Min(100, [Math]::Max(1, $ms)))
+    }
+}
+
+function Set-GameFocus {
+    if ($script:Proc.HasExited) { return $false }
+    $ok = [SsxAuto.Native]::Focus($script:Hwnd)
+    if (-not $ok -and -not $script:FocusWarned) {
+        Write-Host "WARNING: could not confirm foreground focus; key presses may not reach the game."
+        $script:FocusWarned = $true
+    }
+    return $ok
+}
+
+function Send-ChordDown {
+    param($Chord)
+    foreach ($k in $Chord) {
+        [SsxAuto.Native]::KeyDown([uint16]$k.Vk, [uint16]$k.Scan, [bool]$k.Ext)
+    }
+}
+
+function Send-ChordUp {
+    param($Chord)
+    for ($i = $Chord.Count - 1; $i -ge 0; $i--) {
+        $k = $Chord[$i]
+        [SsxAuto.Native]::KeyUp([uint16]$k.Vk, [uint16]$k.Scan, [bool]$k.Ext)
+    }
+}
+
+# Presses the chord, waits, then always releases it (even if the wait is cut
+# short). Returns Wait-Slice's result.
+function Invoke-InputChord {
+    param($Chord, [double]$HoldSeconds)
+    Send-ChordDown $Chord
+    try {
+        return (Wait-Slice $HoldSeconds)
+    } finally {
+        Send-ChordUp $Chord
+    }
+}
+
+function Invoke-PressStep {
+    param($Step)
+    $chord = $KeyMap[$Step.Button]
+    for ($i = 0; $i -lt $Step.Count; $i++) {
+        [void](Set-GameFocus)
+        if ($script:Proc.HasExited) { return $false }
+        if (-not (Invoke-InputChord $chord 0.08)) { return $false }
+        $script:PressCount++
+        if ($i -lt ($Step.Count - 1) -and $Step.Interval -gt 0.0) {
+            if (-not (Wait-Slice $Step.Interval)) { return $false }
+        }
+    }
+    return $true
+}
+
+# Parsed before launch so a bad script fails fast (no game process started).
+if ($Script) {
+    if (-not (Test-Path -LiteralPath $Script -PathType Leaf)) {
+        throw "Script not found: $Script"
+    }
+    $ScriptFile = (Resolve-Path -LiteralPath $Script).Path
+    $ScriptSteps = Read-InputScript $ScriptFile
+    Write-Host ("Script: {0} ({1} steps)" -f $ScriptFile, $ScriptSteps.Count)
+}
 
 # ---- 1. Launch ----
 # The game rejects duplicate flags (then ignores the whole command line), so a
@@ -266,38 +558,102 @@ if ($hwnd -eq [IntPtr]::Zero) {
 Write-Host ("Window ready: handle=0x{0} (after {1:N1} s)" -f $hwnd.ToInt64().ToString('X'), ((Get-Date) - $start).TotalSeconds)
 
 # ---- 2. Drive the game ----
-$loopStart = Get-Date
-$pressCount = 0
-$nextShot = 0.0
-$shotCount = 0
-$focusWarned = $false
+$LoopStart = Get-Date
+$PressCount = 0
+$NextShot = 0.0
+$ShotCount = 0
+$FocusWarned = $false
+$CheckpointCount = 0
+$ScriptStepCount = 0
+$ScriptLogPath = ""
 
-while (-not $proc.HasExited) {
-    $t = ((Get-Date) - $loopStart).TotalSeconds
-    if ($t -ge $Seconds) { break }
+$endedByScript = $false
+if ($Script) {
+    $ScriptLogPath = Join-Path $OutDir "script_log.txt"
+    Set-Content -LiteralPath $ScriptLogPath -Encoding UTF8 -Value @(
+        "# run_ssx_auto.ps1 script log",
+        "# script: $ScriptFile",
+        "# started: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
+        ""
+    )
+    Write-ScriptLog ("start script ({0} steps), out={1}" -f $ScriptSteps.Count, $OutDir)
 
-    if ($ScreenshotEvery -gt 0 -and $t -ge $nextShot) {
-        $shotPath = Join-Path $OutDir ("shot_{0:D4}s.png" -f [int]$t)
-        try {
-            Save-ClientShot -Handle $hwnd -Path $shotPath
-            $shotCount++
-        } catch {
-            Write-Host "  screenshot failed: $($_.Exception.Message)"
+    $stopScript = $false
+    for ($idx = 0; $idx -lt $ScriptSteps.Count; $idx++) {
+        if ($proc.HasExited) { Write-ScriptLog "process exited; aborting script"; break }
+        $elapsed = ((Get-Date) - $LoopStart).TotalSeconds
+        if ($elapsed -ge $Seconds) {
+            Write-ScriptLog ("session cap {0} s reached; aborting script" -f $Seconds)
+            break
         }
-        $nextShot += $ScreenshotEvery
+        $step = $ScriptSteps[$idx]
+        $ScriptStepCount = $idx + 1
+        Write-ScriptLog ("step {0}/{1} +{2:N3}s  {3}" -f ($idx + 1), $ScriptSteps.Count, $elapsed, $step.Text)
+        switch ($step.Cmd) {
+            'wait' {
+                if (-not (Wait-Slice $step.Seconds)) {
+                    Write-ScriptLog "  wait cut short"
+                    $stopScript = $true
+                }
+            }
+            'press' {
+                if (-not (Invoke-PressStep $step)) {
+                    Write-ScriptLog "  press cut short"
+                    $stopScript = $true
+                }
+            }
+            'hold' {
+                [void](Set-GameFocus)
+                if (-not $proc.HasExited) {
+                    if (-not (Invoke-InputChord $KeyMap[$step.Button] $step.Seconds)) {
+                        Write-ScriptLog "  hold cut short"
+                        $stopScript = $true
+                    }
+                }
+            }
+            'shot' {
+                [void](Set-GameFocus)
+                $path = Join-Path $OutDir ("cp_" + $step.Name + ".png")
+                try {
+                    if (Save-ClientShot -Handle $hwnd -Path $path) {
+                        $CheckpointCount++
+                        Write-ScriptLog ("  saved {0}" -f $path)
+                        Write-Host ("  checkpoint {0}" -f (Split-Path -Leaf $path))
+                    } else {
+                        Write-ScriptLog ("  skipped checkpoint {0} (no drawable client area)" -f $path)
+                    }
+                } catch {
+                    Write-ScriptLog ("  screenshot failed: {0}" -f $_.Exception.Message)
+                    Write-Host "  screenshot failed: $($_.Exception.Message)"
+                }
+            }
+            'end' {
+                Write-ScriptLog "  end requested"
+                $endedByScript = $true
+            }
+        }
+        if ($endedByScript -or $stopScript) { break }
     }
-
-    if (-not [SsxAuto.Native]::Focus($hwnd) -and -not $focusWarned) {
-        Write-Host "WARNING: could not confirm foreground focus; key presses may not reach the game."
-        $focusWarned = $true
+    if (-not $endedByScript -and -not $proc.HasExited) {
+        Write-ScriptLog "script finished without 'end'; closing gracefully"
     }
+    Write-ScriptLog ("done: {0}/{1} steps, {2} checkpoints" -f $ScriptStepCount, $ScriptSteps.Count, $CheckpointCount)
+} else {
+    while (-not $proc.HasExited) {
+        $t = ((Get-Date) - $LoopStart).TotalSeconds
+        if ($t -ge $Seconds) { break }
 
-    if ($MenuSeconds -gt 0 -and $t -ge $MenuSeconds) { $p = $Presses[1] } else { $p = $Presses[$pressCount % $Presses.Count] }
-    [SsxAuto.Native]::Key($p.Vk, $p.Scan, 80)
-    $pressCount++
+        Save-PeriodicShot
 
-    # ~1.5 s per press cycle (80 ms hold + remainder).
-    Start-Sleep -Milliseconds 1420
+        [void](Set-GameFocus)
+
+        if ($MenuSeconds -gt 0 -and $t -ge $MenuSeconds) { $p = $Presses[1] } else { $p = $Presses[$PressCount % $Presses.Count] }
+        [SsxAuto.Native]::Key($p.Vk, $p.Scan, 80)
+        $PressCount++
+
+        # ~1.5 s per press cycle (80 ms hold + remainder).
+        Start-Sleep -Milliseconds 1420
+    }
 }
 
 # ---- 3. Graceful close ----
@@ -322,8 +678,13 @@ Write-Host ""
 Write-Host "==== Run summary ===="
 Write-Host ("Exit code          : {0}" -f $exitCode)
 Write-Host ("Elapsed (total)    : {0:N1} s" -f $total.TotalSeconds)
-Write-Host ("Presses sent       : {0}" -f $pressCount)
-Write-Host ("Screenshots        : {0} in {1}" -f $shotCount, $OutDir)
+Write-Host ("Presses sent       : {0}" -f $PressCount)
+Write-Host ("Screenshots        : {0} in {1}" -f $ShotCount, $OutDir)
+if ($Script) {
+    Write-Host ("Script steps       : {0}/{1}" -f $ScriptStepCount, $ScriptSteps.Count)
+    Write-Host ("Checkpoints        : {0} (cp_*.png)" -f $CheckpointCount)
+    Write-Host ("Script log         : {0}" -f $ScriptLogPath)
+}
 Write-Host ("Closed via WM_CLOSE: {0}" -f $closedByMessage)
 
 $crash = Get-Item -LiteralPath $CrashFile -ErrorAction SilentlyContinue

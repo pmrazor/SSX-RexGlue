@@ -1,0 +1,58 @@
+# menu_tour.txt - example input script for:
+#   tools\run_ssx_auto.ps1 -Script tools\scripts\menu_tour.txt
+#
+# One step per line; blank lines and everything after '#' are ignored.
+# Times are seconds (floats ok). This is a SKELETON: boot times and menu
+# transitions depend on the machine and save state, so adjust waits/presses to
+# the path you want to reproduce.
+#
+#   wait <seconds>
+#   press <button> [count] [interval_s]    count defaults to 1, interval to 0.5 s
+#   hold <button> <seconds>
+#   shot <name>                            writes <OutDir>\cp_<name>.png
+#   end                                    close the game
+#
+# Buttons: A B X Y START BACK LB RB LT RT LS RS,
+#          UP DOWN LEFT RIGHT (D-pad),
+#          LUP LDOWN LLEFT LRIGHT (left stick),
+#          RUP RDOWN RLEFT RRIGHT (right stick).
+
+# Boot through the publisher/logo screens to the title screen.
+wait 20
+shot title
+
+# START leaves the title screen. On a fresh profile this opens the autosave
+# notice first; A dismisses it and loads the main menu. Raise these waits if
+# loading is slower on your machine.
+press START
+wait 3
+shot start_prompt
+press A
+wait 8
+shot main_menu
+
+# Example: move down one entry with the D-pad, then back up.
+press DOWN 1 0.4
+wait 1.5
+shot menu_down
+press UP 1 0.4
+wait 1.5
+shot menu_up
+
+# Example: confirm an entry (usually starts a load).
+press A
+wait 8
+shot after_confirm
+
+# Example: hold a direction (e.g. auto-scroll a list) for one second.
+hold DOWN 1.0
+wait 1.0
+shot menu_hold_down
+
+# Example: back out of a submenu.
+press B
+wait 2
+shot menu_back
+
+# Close the game; run_ssx_auto.ps1 then reports the exit code.
+end

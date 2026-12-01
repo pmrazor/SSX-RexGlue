@@ -1,18 +1,23 @@
 <#
 .SYNOPSIS
-  Compares two directories of automation screenshots (shot_NNNNs.png): a reference
-  run (xenos GPU emulation) against a test run (e.g. --ssx_renderer=native).
+  Compares two directories of automation screenshots (cp_<name>.png checkpoints
+  and shot_NNNNs.png periodic shots): a reference run (xenos GPU emulation)
+  against a test run (e.g. --ssx_renderer=native).
 
 .DESCRIPTION
-  Pairs files by nearest timestamp (within -MaxSkew seconds), then per pair computes
-  mean SSIM on luma (8x8 windows, C1=(0.01*255)^2, C2=(0.03*255)^2, at -Scale size),
-  mean absolute difference per RGB channel, and an R/B-swap hint (test with R and B
-  swapped scores clearly higher than unswapped). Writes diff_<pair>.png (abs luma
-  diff x4) and sbs_<pair>.png (reference | test | heatmap) plus report.csv to -Out.
-  The FPS overlay box (-IgnoreRect, source pixels of the reference resolution) is
-  excluded from SSIM windows and the mean difference. Pass -IgnoreRect "" to disable.
-  Exit code 0 if every pair passes (SSIM >= -Threshold), 1 otherwise (also when no
-  pairs are found). Needs only Windows PowerShell 5.1 (System.Drawing + Add-Type).
+  Checkpoint files cp_<name>.png are paired first by exact file name. The
+  remaining shot_NNNNs.png files are paired by nearest timestamp (within
+  -MaxSkew seconds). Per pair it computes mean SSIM on luma (8x8 windows,
+  C1=(0.01*255)^2, C2=(0.03*255)^2, at -Scale size), mean absolute difference
+  per RGB channel, and an R/B-swap hint (test with R and B swapped scores
+  clearly higher than unswapped). Writes diff_<pair>.png (abs luma diff x4) and
+  sbs_<pair>.png (reference | test | heatmap) plus report.csv to -Out; the table
+  and CSV list checkpoint pairs first (Kind = checkpoint), then time pairs
+  (Kind = time). The FPS overlay box (-IgnoreRect, source pixels of the
+  reference resolution) is excluded from SSIM windows and the mean difference.
+  Pass -IgnoreRect "" to disable. Exit code 0 if every pair passes
+  (SSIM >= -Threshold), 1 otherwise (also when no pairs are found). Needs only
+  Windows PowerShell 5.1 (System.Drawing + Add-Type).
 
 .EXAMPLE
   .\tools\compare_shots.ps1 -Reference C:\tmp\run_xen -Test C:\tmp\run_native
@@ -161,6 +166,12 @@ function Get-Shots([string]$dir) {
     } | Sort-Object T
 }
 
+function Get-Checkpoints([string]$dir) {
+    Get-ChildItem -LiteralPath $dir -Filter 'cp_*.png' | ForEach-Object {
+        if ($_.Name -match '^cp_(.+)\.png$') { [pscustomobject]@{ Path = $_.FullName; Name = $_.Name } }
+    } | Sort-Object Name
+}
+
 $rc = $null
 if ($IgnoreRect -and $IgnoreRect.Trim()) {
     $rc = [int[]]($IgnoreRect -split '\s*,\s*')
@@ -169,6 +180,22 @@ if ($IgnoreRect -and $IgnoreRect.Trim()) {
 
 $refs = @(Get-Shots $Reference)
 $tsts = @(Get-Shots $Test)
+$cpRefs = @(Get-Checkpoints $Reference)
+$cpTsts = @(Get-Checkpoints $Test)
+
+# Compare jobs in report order: checkpoints first (exact cp_<name>.png name
+# match), then periodic shots paired by nearest timestamp.
+$jobs = @()
+$usedCpR = @{}; $usedCpT = @{}
+$cpTstByName = @{}
+foreach ($t in $cpTsts) { $cpTstByName[$t.Name] = $t }
+foreach ($r in $cpRefs) {
+    if (-not $cpTstByName.ContainsKey($r.Name)) { continue }
+    $t = $cpTstByName[$r.Name]
+    $usedCpR[$r.Name] = 1; $usedCpT[$t.Name] = 1
+    $jobs += [pscustomobject]@{ Kind = 'checkpoint'; Ref = $r; Test = $t; Base = [IO.Path]::GetFileNameWithoutExtension($r.Name) }
+}
+
 # Greedy pairing by smallest time difference within MaxSkew; each file used once.
 $cands = foreach ($r in $refs) { foreach ($t in $tsts) {
     $d = [Math]::Abs($r.T - $t.T); if ($d -le $MaxSkew) { [pscustomobject]@{ D = $d; R = $r; T = $t } } } }
@@ -178,18 +205,25 @@ foreach ($c in ($cands | Sort-Object D, @{Expression = { $_.R.T } })) {
     $usedR[$c.R.Name] = 1; $usedT[$c.T.Name] = 1; $pairs += $c
 }
 $pairs = @($pairs | Sort-Object { $_.R.T })
+foreach ($p in $pairs) {
+    $base = ('{0:D4}s_{1:D4}s' -f $p.R.T, $p.T.T)
+    $jobs += [pscustomobject]@{ Kind = 'time'; Ref = $p.R; Test = $p.T; Base = $base }
+}
+
+$unCpR = @($cpRefs | Where-Object { -not $usedCpR.ContainsKey($_.Name) })
+$unCpT = @($cpTsts | Where-Object { -not $usedCpT.ContainsKey($_.Name) })
 $unR = @($refs | Where-Object { -not $usedR.ContainsKey($_.Name) })
 $unT = @($tsts | Where-Object { -not $usedT.ContainsKey($_.Name) })
 
 $rows = @()
-foreach ($p in $pairs) {
-    $name = ('{0:D4}s_{1:D4}s' -f $p.R.T, $p.T.T)
-    $a = [ShotImg]::Load($p.R.Path); $b = [ShotImg]::Load($p.T.Path)
+foreach ($j in $jobs) {
+    $a = [ShotImg]::Load($j.Ref.Path); $b = [ShotImg]::Load($j.Test.Path)
     $vw = [Math]::Min(960, $a.W); $vh = [int]($a.H * $vw / $a.W)
-    $m = [ShotCmp]::Compare($a, $b, $Scale, $rc, $vw, $vh, (Join-Path $Out "diff_$name.png"), (Join-Path $Out "sbs_$name.png"))
+    $m = [ShotCmp]::Compare($a, $b, $Scale, $rc, $vw, $vh, (Join-Path $Out "diff_$($j.Base).png"), (Join-Path $Out "sbs_$($j.Base).png"))
     $hint = if ($m[4] -gt $m[0] + 0.05) { 'RB-SWAP?' } else { '-' }
     $rows += [pscustomobject]@{
-        Pair = "$($p.R.Name) | $($p.T.Name)"; SSIM = [Math]::Round($m[0], 4)
+        Kind = $j.Kind
+        Pair = "$($j.Ref.Name) | $($j.Test.Name)"; SSIM = [Math]::Round($m[0], 4)
         MadR = [Math]::Round($m[1], 2); MadG = [Math]::Round($m[2], 2); MadB = [Math]::Round($m[3], 2)
         SSIM_RBSwapped = [Math]::Round($m[4], 4); RBSwapHint = $hint
         Result = if ($m[0] -ge $Threshold) { 'PASS' } else { 'FAIL' }
@@ -197,6 +231,8 @@ foreach ($p in $pairs) {
 }
 $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 $rows | Export-Csv -Path (Join-Path $Out 'report.csv') -NoTypeInformation -Encoding UTF8
+if ($unCpR.Count) { Write-Host ("Unpaired reference checkpoint: " + (($unCpR | ForEach-Object Name) -join ', ')) }
+if ($unCpT.Count) { Write-Host ("Unpaired test checkpoint: " + (($unCpT | ForEach-Object Name) -join ', ')) }
 if ($unR.Count) { Write-Host ("Unpaired reference: " + (($unR | ForEach-Object Name) -join ', ')) }
 if ($unT.Count) { Write-Host ("Unpaired test: " + (($unT | ForEach-Object Name) -join ', ')) }
 Write-Host "Output: $Out"
