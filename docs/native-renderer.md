@@ -219,6 +219,8 @@ In `xenos` mode, every hook reduces to a single relaxed atomic branch (`!g_nativ
 #### CPU Write Invalidation
 - Build a ~150-line `PhysicalRangeWatcher` on `rex::memory::Memory::RegisterPhysicalMemoryInvalidationCallback` + `EnablePhysicalMemoryAccessCallbacks` (already in `rexruntime`).
 - Register watches **only** on CPU-sourced textures (and unlocked static VBs/IBs) so streamed `.xpr`/`.dds` overwrites automatically mark affected cache entries dirty without polling or hashing every draw.
+- A watched write doesn't always mean the texture bytes changed (row padding, neighbouring allocations in the same watch block, or the guest regenerating identical data — SSX rewrites its 32×32×32 linear 3D LUT volumes every frame). Before re-uploading a dirty entry, hash the base + mip extents and skip the upload if the fingerprint matches the last upload (`identical_skips` in `--ssx_native_texture_stats`, reported in the `TextureManager summary`).
+- Fetch/layout diagnostics log the dimension, depth and pitch next to the guest extent, because a linear 3D volume's pitch-aligned extent (e.g. 32×32×32 `k_8_8_8_8` = 256 KiB with 256-byte rows) is not an oversized 2D texture. A one-time warning fires if `texture_util::GetGuestTextureLayout` returns a base/mip extent far beyond the pitch-, tile- and depth-aligned upper bound.
 - **Never** watch GPU-resident resolve target addresses — the game never CPU-writes into live resolve targets, avoiding spurious page faults.
 - On macOS ARM64 (16 KiB host pages), align/coalesce watch ranges to host page granularity and monitor fault rate via a debug counter.
 

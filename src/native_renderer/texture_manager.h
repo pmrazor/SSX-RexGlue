@@ -199,7 +199,10 @@ class TextureManager {
     bool supports_transfer_src = false;
     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     std::unordered_map<uint32_t, VkImageView> views;
-    uint64_t content_hash = 0;  // Legacy hash validation (--ssx_native_texture_watch=false)
+    // Fingerprint of the last uploaded guest bytes; in watch mode it lets a dirty hit whose
+    // content is unchanged (padding / shared watch-block writes / regenerated identical
+    // data) skip the redundant re-upload.
+    uint64_t content_hash = 0;
     uint64_t last_validated_frame = 0;
     // Write-watch validation: guest pages are armed before upload; the entry is dirty if any of
     // its pages has a write epoch newer than watch_epoch.
@@ -292,6 +295,7 @@ class TextureManager {
   mutable uint64_t stat_hash_bytes_ = 0;
   uint64_t stat_hash_ns_ = 0;
   uint64_t stat_dirty_uploads_ = 0;
+  uint64_t stat_identical_skips_ = 0;
   uint32_t stat_dirty_log_budget_ = 60;
   uint64_t stat_upload_ns_ = 0;
   uint64_t stat_uploads_ = 0;
@@ -299,6 +303,13 @@ class TextureManager {
   uint64_t stat_scans_ = 0;
   uint64_t stat_frames_ = 0;
   uint64_t stat_last_log_ns_ = 0;
+  // First/last dirty guest pages found by the latest IsEntryDirty scan (for the stats log).
+  uint32_t last_dirty_first_page_ = UINT32_MAX;
+  uint32_t last_dirty_last_page_ = UINT32_MAX;
+  uint32_t last_dirty_page_count_ = 0;
+  bool last_dirty_is_mips_ = false;
+  // One-time extent sanity check warning.
+  bool extent_warning_logged_ = false;
 
   VmaAllocator vma_allocator_ = VK_NULL_HANDLE;
   std::unique_ptr<rex::ui::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
@@ -346,6 +357,7 @@ class TextureManager {
   uint64_t total_resolve_calls_ = 0;
   uint64_t total_cache_hits_ = 0;
   uint64_t total_reuploads_hash_changed_ = 0;
+  uint64_t total_identical_skips_ = 0;
   uint64_t total_upload_failures_ = 0;
   uint64_t total_invalid_fetch_ = 0;
   uint64_t dump_skipped_all_zero_ = 0;

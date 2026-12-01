@@ -637,6 +637,45 @@ bool WriteRgba8Png(const std::filesystem::path& path, uint32_t width, uint32_t h
   return out.good();
 }
 
+// Rough upper bound of the guest bytes actually addressed by the base level of a texture,
+// from its dimensions, pitch, format and depth / layer count. Used only for a one-time
+// sanity check of texture_util::GetGuestTextureLayout's extents - deliberately generous
+// (both width and pitch, tile alignment) so legitimate sub-rectangle textures and linear
+// volume textures (whose rows are 256-byte aligned) never trigger it.
+uint64_t EstimateGuestBaseUpperBoundBytes(const TextureKey& key, const FormatInfo& format_info) {
+  const uint32_t block_w = std::max(format_info.block_width, UINT32_C(1));
+  const uint32_t block_h = std::max(format_info.block_height, UINT32_C(1));
+  const uint32_t bytes_per_block = format_info.bytes_per_block();
+  if (bytes_per_block == 0u) {
+    return 0;
+  }
+  uint32_t row_texels = key.GetWidth();
+  if (!key.tiled) {
+    // Linear rows are pitch-aligned; the guest may use a sub-rectangle of a larger surface.
+    row_texels = std::max(row_texels, uint32_t(key.pitch) << 5);
+  }
+  uint32_t blocks_x = rex::align(row_texels, block_w) / block_w;
+  uint32_t blocks_y = rex::align(key.GetHeight(), block_h) / block_h;
+  if (key.tiled) {
+    blocks_x = rex::align(blocks_x, xenos::kTextureTileWidthHeight);
+    blocks_y = rex::align(blocks_y, xenos::kTextureTileWidthHeight);
+  }
+  uint64_t slices;
+  switch (key.dimension) {
+    case xenos::DataDimension::k2DOrStacked:
+    case xenos::DataDimension::k3D:
+      slices = key.GetDepthOrArraySize();
+      break;
+    case xenos::DataDimension::kCube:
+      slices = 6u;
+      break;
+    default:
+      slices = 1u;
+      break;
+  }
+  return uint64_t(blocks_x) * blocks_y * slices * bytes_per_block;
+}
+
 }  // namespace
 
 TextureManager::~TextureManager() { Shutdown(); }
@@ -1213,13 +1252,15 @@ void TextureManager::LogPerfStats() {
   }
   REXLOG_INFO(
       "TexStats: frames={} entries={} hash_calls={} hash_MiB={:.1f} hash_ms={:.2f} "
-      "dirty_uploads={} arms={} scans={} cb_calls={} cb_pages={} uploads={} upload_ms={:.2f}",
+      "dirty_uploads={} identical_skips={} arms={} scans={} cb_calls={} cb_pages={} uploads={} "
+      "upload_ms={:.2f}",
       stat_frames_, textures_.size(), stat_hash_calls_, double(stat_hash_bytes_) / 1048576.0,
-      double(stat_hash_ns_) / 1e6, stat_dirty_uploads_, stat_arm_calls_, stat_scans_,
-      stat_callbacks_.exchange(0), stat_callback_pages_.exchange(0), stat_uploads_,
+      double(stat_hash_ns_) / 1e6, stat_dirty_uploads_, stat_identical_skips_, stat_arm_calls_,
+      stat_scans_, stat_callbacks_.exchange(0), stat_callback_pages_.exchange(0), stat_uploads_,
       double(stat_upload_ns_) / 1e6);
-  stat_hash_calls_ = stat_hash_bytes_ = stat_hash_ns_ = stat_dirty_uploads_ = stat_arm_calls_ =
-      stat_scans_ = stat_frames_ = stat_uploads_ = stat_upload_ns_ = 0;
+  stat_hash_calls_ = stat_hash_bytes_ = stat_hash_ns_ = stat_dirty_uploads_ =
+      stat_identical_skips_ = stat_arm_calls_ = stat_scans_ = stat_frames_ = stat_uploads_ =
+          stat_upload_ns_ = 0;
   stat_last_log_ns_ = now_ns;
   stat_dirty_log_budget_ = 4;
 }
@@ -1311,22 +1352,33 @@ bool TextureManager::IsEntryDirty(TextureEntry& entry) {
     return false;
   }
   ++stat_scans_;
-  const auto scan = [&](uint32_t page, uint32_t bytes) {
+  last_dirty_first_page_ = UINT32_MAX;
+  last_dirty_last_page_ = UINT32_MAX;
+  last_dirty_page_count_ = 0;
+  last_dirty_is_mips_ = false;
+  const auto scan = [&](uint32_t page, uint32_t bytes, bool is_mips) {
     if (page == 0u || bytes == 0u || (page << 12) >= kPhysicalMemBytes) {
       return false;
     }
     const uint32_t last =
         std::min<uint32_t>(page + ((bytes - 1u) >> 12), kPhysicalPages - 1u);
+    bool dirty = false;
     for (uint32_t p = page; p <= last; ++p) {
       // Signed distance handles epoch wrap-around.
       if (int32_t(page_epoch_[p].load(std::memory_order_acquire) - entry.watch_epoch) > 0) {
-        return true;
+        if (last_dirty_first_page_ == UINT32_MAX) {
+          last_dirty_first_page_ = p;
+        }
+        last_dirty_last_page_ = p;
+        ++last_dirty_page_count_;
+        last_dirty_is_mips_ = is_mips;
+        dirty = true;
       }
     }
-    return false;
+    return dirty;
   };
-  if (scan(entry.key.base_page, entry.guest_layout.base.level_data_extent_bytes) ||
-      scan(entry.key.mip_page, entry.guest_layout.mips_total_extent_bytes)) {
+  if (scan(entry.key.base_page, entry.guest_layout.base.level_data_extent_bytes, false) ||
+      scan(entry.key.mip_page, entry.guest_layout.mips_total_extent_bytes, true)) {
     return true;
   }
   entry.checked_epoch = global_epoch;
@@ -1584,6 +1636,28 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
   const texture_util::TextureGuestLayout guest_layout = key.GetGuestLayout();
   const uint32_t base_bytes = guest_layout.base.level_data_extent_bytes;
   const uint32_t mips_bytes = guest_layout.mips_total_extent_bytes;
+  if (!extent_warning_logged_) {
+    const FormatInfo* guest_format_info = FormatInfo::Get(key.format);
+    const uint64_t expected_base_bytes =
+        guest_format_info ? EstimateGuestBaseUpperBoundBytes(key, *guest_format_info) : 0u;
+    // A mip chain can't address more than the base level, but packed mips and tiled padding
+    // make the bound fuzzy - allow several times the base bound before warning.
+    const uint64_t expected_mips_bytes = expected_base_bytes * std::max(key.mip_max_level, 1u);
+    const uint64_t extent_limit = expected_base_bytes * 4u + (UINT64_C(1) << 20);
+    const uint64_t mips_limit = expected_mips_bytes * 4u + (UINT64_C(1) << 20);
+    if (expected_base_bytes != 0u && (base_bytes > extent_limit || mips_bytes > mips_limit)) {
+      extent_warning_logged_ = true;
+      REXLOG_WARN(
+          "TextureManager: guest extent looks implausible for {}x{}x{} {} fmt={} tiled={} "
+          "pitch={} base_page={:#x}: base_bytes={} (fit <= {}), mips_bytes={} (fit <= {}); "
+          "check the fetch constant layout/depth decode",
+          key.GetWidth(), key.GetHeight(), key.GetDepthOrArraySize(),
+          DimensionShortName(key.dimension, key.GetDepthOrArraySize()),
+          guest_format_info ? guest_format_info->name : "unknown", uint32_t(key.tiled),
+          key.pitch << 5, uint32_t(key.base_page), base_bytes, extent_limit, mips_bytes,
+          mips_limit);
+    }
+  }
   if (base_bytes > 0u) {
     const uint64_t base_start = uint64_t(key.base_page) << 12;
     if (base_start + rex::align(uint64_t(base_bytes), uint64_t(16)) > 0x20000000ull) {
@@ -1664,6 +1738,16 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
   entry.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
   entry.uploaded = false;
   entry.invalidated = true;
+
+  if (REXCVAR_GET(ssx_native_texture_stats)) {
+    REXLOG_INFO(
+        "TexStats: new {}x{}x{} {} fmt={} tiled={} packed_mips={} pitch={} "
+        "base_page={:#x} base_bytes={} mips_bytes={}",
+        key.GetWidth(), key.GetHeight(), key.GetDepthOrArraySize(),
+        DimensionShortName(key.dimension, key.GetDepthOrArraySize()),
+        FormatInfo::Get(key.format)->name, uint32_t(key.tiled), uint32_t(key.packed_mips),
+        key.pitch << 5, uint32_t(key.base_page), base_bytes, mips_bytes);
+  }
 
   {
     std::lock_guard stats_lock(stats_mutex_);
@@ -2512,20 +2596,23 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
   const bool use_watch = invalidation_handle_ != nullptr;
   bool needs_upload = !entry->uploaded || entry->invalidated;
   bool hash_changed = false;
+  bool dirty_from_watch = false;
+  uint32_t detected_dirty_pages = 0;
+  uint32_t detected_dirty_first_off = 0;
   if (!needs_upload && !entry->gpu_resident) {
     if (use_watch) {
       if (IsEntryDirty(*entry)) {
         needs_upload = true;
         hash_changed = true;
+        dirty_from_watch = true;
         ++stat_dirty_uploads_;
-        if (REXCVAR_GET(ssx_native_texture_stats) && stat_dirty_log_budget_ > 0) {
-          --stat_dirty_log_budget_;
-          REXLOG_INFO("TexStats: dirty re-upload {}x{} fmt={} tiled={} base_page={:#x} base_bytes={} mips_bytes={}",
-                      key.GetWidth(), key.GetHeight(), FormatInfo::Get(key.format)->name,
-                      uint32_t(key.tiled), uint32_t(key.base_page),
-                      entry->guest_layout.base.level_data_extent_bytes,
-                      entry->guest_layout.mips_total_extent_bytes);
-        }
+        detected_dirty_pages = last_dirty_page_count_;
+        const uint32_t dirty_base_page =
+            last_dirty_is_mips_ ? uint32_t(key.mip_page) : uint32_t(key.base_page);
+        detected_dirty_first_off =
+            (last_dirty_first_page_ != UINT32_MAX && last_dirty_first_page_ >= dirty_base_page)
+                ? (last_dirty_first_page_ - dirty_base_page) << 12
+                : 0u;
       }
     } else if (entry->last_validated_frame != current_frame_) {
       const auto t0 = std::chrono::steady_clock::now();
@@ -2542,33 +2629,75 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
   }
 
   if (needs_upload) {
+    uint64_t dirty_fingerprint = 0;
+    bool content_unchanged = false;
     if (use_watch) {
       // Arm before reading guest memory so no CPU write can slip between upload and watch.
       ArmEntry(*entry);
+      if (dirty_from_watch && entry->content_hash != 0u) {
+        // A watched page was written, but the write may have changed only padding, unrelated
+        // memory in the same watch block, or the guest may have regenerated identical data
+        // (SSX rewrites its 32x32x32 linear 3D LUT volumes every frame). Hashing the extent
+        // before uploading avoids redundant uploads of unchanged contents.
+        const auto hash_t0 = std::chrono::steady_clock::now();
+        dirty_fingerprint = ComputeContentFingerprint(*entry);
+        stat_hash_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - hash_t0)
+                                      .count());
+        content_unchanged = dirty_fingerprint == entry->content_hash;
+      }
     }
-    const auto upload_t0 = std::chrono::steady_clock::now();
-    const bool upload_ok = UploadTextureData(*entry, external_cmd, external_submission);
-    stat_upload_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    std::chrono::steady_clock::now() - upload_t0)
-                                    .count());
-    ++stat_uploads_;
-    if (!upload_ok) {
+    if (content_unchanged) {
+      ++stat_identical_skips_;
+      hash_changed = false;
+      entry->last_validated_frame = current_frame_;
+      entry->uploaded = true;
+      entry->invalidated = false;
       std::lock_guard stats_lock(stats_mutex_);
-      ++total_upload_failures_;
-      return out;
-    }
-    if (!use_watch) {
-      entry->content_hash = ComputeContentFingerprint(*entry);
-    }
-    entry->last_validated_frame = current_frame_;
-    entry->uploaded = true;
-    entry->invalidated = false;
-    entry->resolved_rb_swapped = false;
+      ++total_cache_hits_;
+      ++total_identical_skips_;
+    } else {
+      if (REXCVAR_GET(ssx_native_texture_stats) && dirty_from_watch &&
+          stat_dirty_log_budget_ > 0) {
+        --stat_dirty_log_budget_;
+        REXLOG_INFO(
+            "TexStats: dirty re-upload {}x{}x{} {} fmt={} tiled={} pitch={} base_page={:#x} "
+            "base_bytes={} mips_bytes={} dirty_pages={} dirty_first_off={:#x}",
+            key.GetWidth(), key.GetHeight(), key.GetDepthOrArraySize(),
+            DimensionShortName(key.dimension, key.GetDepthOrArraySize()),
+            FormatInfo::Get(key.format)->name, uint32_t(key.tiled), key.pitch << 5,
+            uint32_t(key.base_page), entry->guest_layout.base.level_data_extent_bytes,
+            entry->guest_layout.mips_total_extent_bytes, detected_dirty_pages,
+            detected_dirty_first_off);
+      }
+      const auto upload_t0 = std::chrono::steady_clock::now();
+      const bool upload_ok = UploadTextureData(*entry, external_cmd, external_submission);
+      stat_upload_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - upload_t0)
+                                      .count());
+      ++stat_uploads_;
+      if (!upload_ok) {
+        std::lock_guard stats_lock(stats_mutex_);
+        ++total_upload_failures_;
+        return out;
+      }
+      if (!use_watch) {
+        entry->content_hash = ComputeContentFingerprint(*entry);
+      } else if (dirty_from_watch && entry->content_hash != 0u) {
+        entry->content_hash = dirty_fingerprint;
+      } else {
+        entry->content_hash = ComputeContentFingerprint(*entry);
+      }
+      entry->last_validated_frame = current_frame_;
+      entry->uploaded = true;
+      entry->invalidated = false;
+      entry->resolved_rb_swapped = false;
 
-    std::lock_guard stats_lock(stats_mutex_);
-    ++uploads_by_format_[uint32_t(key.format) & 0x3Fu];
-    if (hash_changed) {
-      ++total_reuploads_hash_changed_;
+      std::lock_guard stats_lock(stats_mutex_);
+      ++uploads_by_format_[uint32_t(key.format) & 0x3Fu];
+      if (hash_changed) {
+        ++total_reuploads_hash_changed_;
+      }
     }
   } else {
     std::lock_guard stats_lock(stats_mutex_);
@@ -3138,9 +3267,9 @@ void TextureManager::LogSummary() const {
   }
   REXLOG_INFO(
       "TextureManager summary: resolve_calls={}, cache_hits={}, hash_reuploads={}, "
-      "invalid_fetch={}, upload_failures={}",
-      total_resolve_calls_, total_cache_hits_, total_reuploads_hash_changed_, total_invalid_fetch_,
-      total_upload_failures_);
+      "identical_skips={}, invalid_fetch={}, upload_failures={}",
+      total_resolve_calls_, total_cache_hits_, total_reuploads_hash_changed_,
+      total_identical_skips_, total_invalid_fetch_, total_upload_failures_);
   for (uint32_t i = 0; i < 64u; ++i) {
     if (distinct_by_format_[i] == 0 && uploads_by_format_[i] == 0) {
       continue;
