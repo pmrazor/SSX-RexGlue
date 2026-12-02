@@ -36,6 +36,10 @@ REXCVAR_DEFINE_STRING(ssx_native_resolve_dump, "", "SSX",
 REXCVAR_DEFINE_BOOL(ssx_native_draws, true, "SSX",
                     "Native renderer: record guest draws (false = M0 behaviour, only the clear "
                     "color is presented).");
+REXCVAR_DEFINE_BOOL(ssx_native_perf_stats, false, "SSX",
+                    "Native renderer: log guest-thread cost per second (frames, draws, us per "
+                    "draw inside the draw hooks with a per-stage breakdown, clears, resolves, "
+                    "swap and fence waits).");
 
 namespace ssx::native {
 
@@ -160,6 +164,8 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
 
   vulkan_device_ = vulkan_device;
   presenter_ = presenter;
+  perf_on_ = REXCVAR_GET(ssx_native_perf_stats);
+  perf_window_start_ns_ = perf_on_ ? PerfNowNs() : 0;
   submission_tracker_ =
       std::make_unique<rex::ui::vulkan::VulkanSubmissionTracker>(vulkan_device_);
   if (!ExtraVk().Load(vulkan_device_)) {
@@ -524,6 +530,9 @@ bool NativeRenderer::BeginCommandsLocked() {
   }
   buffer_manager_->BeginSlot(current_slot_);
   InvalidateConstantCachesLocked();
+  recorded_.valid = false;
+  ring_index_buffer_bound_ = false;
+  texture_set_cache_.clear();
 
   VkCommandBufferBeginInfo begin_info{};
   begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -647,6 +656,7 @@ bool NativeRenderer::UploadConstantLocked(ConstantUploadCache& cache, const void
     return false;
   }
   std::memcpy(dst, data, size);
+  perf_.constant_bytes += size;
   cache.last_bytes.assign(static_cast<const uint8_t*>(data),
                           static_cast<const uint8_t*>(data) + size);
   cache.last_offset = offset;
@@ -721,6 +731,8 @@ bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_writte
     info.pStencilAttachment = &depth_attachment;
   }
   vulkan_device_->functions().vkCmdBeginRendering(cmd, &info);
+  ++perf_.render_passes;
+  recorded_.valid = false;
   rendering_active_ = true;
   active_color_ = color;
   active_depth_ = depth;
@@ -834,6 +846,7 @@ bool NativeRenderer::SubmitEmptyFenceSignalLocked() {
 }
 
 uint32_t NativeRenderer::InsertFence(uint8_t* base, uint32_t dev) {
+  PerfScope perf_scope(perf_on_, perf_, PerfStage::kFenceQuery);
   std::lock_guard lock(gpu_mutex_);
   dev = ResolveDeviceAddr(base, dev);
   const uint32_t fence = current_fence_++;
@@ -848,6 +861,7 @@ uint32_t NativeRenderer::InsertFence(uint8_t* base, uint32_t dev) {
 }
 
 uint32_t NativeRenderer::GetCurrentFence(uint8_t* base) {
+  PerfScope perf_scope(perf_on_, perf_, PerfStage::kFenceQuery);
   std::lock_guard lock(gpu_mutex_);
   const uint32_t dev = ResolveDeviceAddr(base, 0);
   RefreshCompletedFencesLocked(base, dev);
@@ -858,6 +872,7 @@ uint32_t NativeRenderer::IsFencePending(uint8_t* base, uint32_t fence) {
   if (fence == 0u) {
     return 0u;
   }
+  PerfScope perf_scope(perf_on_, perf_, PerfStage::kFenceQuery);
   std::lock_guard lock(gpu_mutex_);
   const uint32_t dev = ResolveDeviceAddr(base, 0);
   if (fence == current_fence_) {
@@ -876,6 +891,7 @@ uint32_t NativeRenderer::IsFencePending(uint8_t* base, uint32_t fence) {
     const uint64_t cur_sub = submission_tracker_->GetCurrentSubmission();
     for (const auto& [f, sub] : pending_fences_) {
       if (f == fence && sub >= cur_sub) {
+        ++perf_.fence_query_submits;
         SubmitEmptyFenceSignalLocked();
         break;
       }
@@ -890,6 +906,7 @@ void NativeRenderer::BlockOnFence(uint8_t* base, uint32_t fence) {
   if (fence == 0u) {
     return;
   }
+  PerfScope perf_scope(perf_on_, perf_, PerfStage::kFenceWait);
   std::lock_guard lock(gpu_mutex_);
   const uint32_t dev = ResolveDeviceAddr(base, 0);
   if (fence == current_fence_) {
@@ -936,6 +953,7 @@ void NativeRenderer::BlockOnFence(uint8_t* base, uint32_t fence) {
 }
 
 void NativeRenderer::BlockUntilIdle(uint8_t* base, uint32_t dev) {
+  PerfScope perf_scope(perf_on_, perf_, PerfStage::kFenceWait);
   std::lock_guard lock(gpu_mutex_);
   dev = ResolveDeviceAddr(base, dev);
   if (submission_tracker_) {
@@ -1210,6 +1228,7 @@ bool NativeRenderer::PresentLocked(
 }
 
 void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
+  const uint64_t swap_enter_ns = perf_on_ ? PerfNowNs() : 0;
   AwaitPendingAsyncResources();
 
   rex::system::X_VIDEO_MODE video_mode{};
@@ -1304,6 +1323,12 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
     }
   }
   frame_draws_ = 0;
+  if (perf_on_) {
+    perf_.stage_ns[size_t(PerfStage::kSwap)].fetch_add(PerfNowNs() - swap_enter_ns,
+                                                       std::memory_order_relaxed);
+    ++perf_.frames;
+    PerfReportLocked();
+  }
   const uint64_t swaps = swap_count_.fetch_add(1, std::memory_order_relaxed) + 1;
   if ((swaps % 600u) == 0u) {
     REXLOG_INFO(
@@ -1345,6 +1370,97 @@ static const char* HostTopologyName(uint32_t topology) {
     default:
       return "other";
   }
+}
+
+void NativeRenderer::PerfReportLocked() {
+  const uint64_t now = PerfNowNs();
+  const uint64_t window_ns = now - perf_window_start_ns_;
+  if (window_ns < 1000000000ull) {
+    return;
+  }
+  std::array<uint64_t, size_t(PerfStage::kCount)> ns{};
+  for (size_t i = 0; i < ns.size(); ++i) {
+    ns[i] = perf_.stage_ns[i].exchange(0, std::memory_order_relaxed);
+  }
+  const double secs = double(window_ns) * 1e-9;
+  const double frames = double(std::max<uint64_t>(perf_.frames, 1));
+  const double draws = double(std::max<uint64_t>(perf_.draw_calls, 1));
+  auto ms_per_frame = [&](uint64_t v) { return double(v) * 1e-6 / frames; };
+  auto us_per_draw = [&](PerfStage st) { return double(ns[size_t(st)]) * 1e-3 / draws; };
+  uint64_t draw_stage_sum = 0;
+  for (size_t i = 0; i < size_t(PerfStage::kDrawOther); ++i) {
+    draw_stage_sum += ns[i];
+  }
+  // Draw hook time not charged to a named stage (early outs, rasterization checks,
+  // BeginCommandsLocked slot waits, out-of-space resubmission, bookkeeping).
+  const uint64_t other_ns =
+      perf_.draw_hook_ns > draw_stage_sum ? perf_.draw_hook_ns - draw_stage_sum : 0;
+  const uint64_t hooks_ns = perf_.draw_hook_ns + ns[size_t(PerfStage::kClear)] +
+                            ns[size_t(PerfStage::kResolve)] + ns[size_t(PerfStage::kSwap)] +
+                            ns[size_t(PerfStage::kFenceWait)] +
+                            ns[size_t(PerfStage::kFenceQuery)];
+  const uint64_t submissions = stats_.submissions - perf_last_submissions_;
+  const uint64_t ring_bytes =
+      buffer_manager_ ? buffer_manager_->bytes_uploaded_total() - perf_last_ring_bytes_ : 0;
+  const uint64_t dedup_hits =
+      buffer_manager_ ? buffer_manager_->dedup_hits_total() - perf_last_dedup_hits_ : 0;
+  REXLOG_INFO(
+      "NativeRenderer perf: fps={:.1f} draws/f={:.0f} (done {:.0f}) clears/f={:.1f} "
+      "resolves/f={:.1f} subs/f={:.2f} (fence_q {:.2f}, oos {:.2f}) passes/f={:.1f} "
+      "tex/draw={:.2f} vtx={:.0f} KiB/f (dedup hits/f {:.1f}) idx={:.0f} KiB/f const={:.0f} KiB/f",
+      double(perf_.frames) / secs, double(perf_.draw_calls) / frames,
+      double(perf_.draws_done) / frames, double(perf_.clear_calls) / frames,
+      double(perf_.resolve_calls) / frames, double(submissions) / frames,
+      double(perf_.fence_query_submits) / frames, double(perf_.oos_submits) / frames,
+      double(perf_.render_passes) / frames, double(perf_.texture_bindings) / draws,
+      double(ring_bytes) / 1024.0 / frames, double(dedup_hits) / frames,
+      double(perf_.index_bytes) / 1024.0 / frames, double(perf_.constant_bytes) / 1024.0 / frames);
+  REXLOG_INFO(
+      "NativeRenderer perf: frame={:.2f} ms hooks={:.2f} ms ({:.0f}%): draws={:.2f} ms "
+      "({:.2f} us/draw) clear={:.2f} resolve={:.2f} swap={:.2f} fence_wait={:.2f} "
+      "fence_query={:.2f}",
+      1000.0 * secs / frames, ms_per_frame(hooks_ns),
+      100.0 * double(hooks_ns) / double(window_ns), ms_per_frame(perf_.draw_hook_ns),
+      double(perf_.draw_hook_ns) * 1e-3 / draws, ms_per_frame(ns[size_t(PerfStage::kClear)]),
+      ms_per_frame(ns[size_t(PerfStage::kResolve)]), ms_per_frame(ns[size_t(PerfStage::kSwap)]),
+      ms_per_frame(ns[size_t(PerfStage::kFenceWait)]),
+      ms_per_frame(ns[size_t(PerfStage::kFenceQuery)]));
+  std::string stages;
+  for (size_t i = 0; i < size_t(PerfStage::kDrawOther); ++i) {
+    stages += fmt::format("{}={:.2f} ", kPerfStageNames[i], us_per_draw(PerfStage(i)));
+  }
+  stages += fmt::format("other={:.2f}", double(other_ns) * 1e-3 / draws);
+  REXLOG_INFO("NativeRenderer perf: us/draw {}", stages);
+  const uint64_t write_gen = buffer_manager_ ? buffer_manager_->write_generation() : 0;
+  REXLOG_INFO(
+      "NativeRenderer perf: vertex streams/f={:.0f} (range-limited {:.0f}%) whole-buffer "
+      "equivalent={:.0f} KiB/f, VB/IB/texture locks/f={:.1f}",
+      double(perf_.vertex_streams) / frames,
+      perf_.vertex_streams ? 100.0 * double(perf_.vertex_range_streams) /
+                                 double(perf_.vertex_streams)
+                           : 0.0,
+      double(perf_.vertex_full_bytes) / 1024.0 / frames,
+      double(write_gen - perf_last_write_gen_) / frames);
+  perf_last_write_gen_ = write_gen;
+  perf_.vertex_streams = perf_.vertex_range_streams = perf_.vertex_full_bytes = 0;
+
+  perf_.draw_hook_ns = 0;
+  perf_.draw_calls = 0;
+  perf_.draws_done = 0;
+  perf_.clear_calls = 0;
+  perf_.resolve_calls = 0;
+  perf_.texture_bindings = 0;
+  perf_.vertex_bytes = 0;
+  perf_.index_bytes = 0;
+  perf_.constant_bytes = 0;
+  perf_.fence_query_submits = 0;
+  perf_.oos_submits = 0;
+  perf_.render_passes = 0;
+  perf_.frames = 0;
+  perf_last_submissions_ = stats_.submissions;
+  perf_last_ring_bytes_ = buffer_manager_ ? buffer_manager_->bytes_uploaded_total() : 0;
+  perf_last_dedup_hits_ = buffer_manager_ ? buffer_manager_->dedup_hits_total() : 0;
+  perf_window_start_ns_ = now;
 }
 
 void NativeRenderer::LogSummary() const {

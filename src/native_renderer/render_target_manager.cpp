@@ -706,6 +706,9 @@ void RenderTargetManager::RecordAliasObservation(const RenderTarget& src, const 
 }
 
 bool RenderTargetManager::NeedsSync(const RenderTarget& rt) const noexcept {
+  if (rt.no_sync_seq == write_seq_counter_) {
+    return false;
+  }
   const uint32_t base = rt.edram_layout.base_tiles;
   const uint32_t count = rt.edram_layout.tile_count;
   for (uint32_t i = 0; i < count; ++i) {
@@ -715,6 +718,7 @@ bool RenderTargetManager::NeedsSync(const RenderTarget& rt) const noexcept {
       return true;
     }
   }
+  rt.no_sync_seq = write_seq_counter_;
   return false;
 }
 

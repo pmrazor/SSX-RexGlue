@@ -24,9 +24,10 @@
 | `src/overrides.cpp` | Guest hooks and the `ssx_*` cvars |
 | `src/native_renderer/native_graphics_system.{h,cpp}` | `IGraphicsSystem` implementation for `--ssx_renderer=native` (VulkanPresenter, GPU MMIO `0x7FC80000`, VBlank thread, no Xenos CP) |
 | `src/native_renderer/native_renderer.{h,cpp}` | Native Vulkan D3D9 HLE renderer (lifecycle, host fence timeline, async resource sync, float constant banks, present compute pipeline) |
-| `src/native_renderer/native_renderer_draw.cpp` | Native draw (`DrawIndexed`, `DrawAuto`, `DrawUP`), `ClearF`, and `Resolve` command recording via dynamic rendering |
+| `src/native_renderer/native_renderer_draw.cpp` | Native draw (`DrawIndexed`, `DrawAuto`, `DrawUP`), `ClearF`, and `Resolve` command recording via dynamic rendering; caches the recorded pipeline/descriptor-set/dynamic state per render pass and binds the ring index buffer once per submission |
+| `src/native_renderer/perf_stats.h` | Guest-thread cost accounting for `--ssx_native_perf_stats` (`PerfStage`, `PerfLap`, `PerfScope`; all no-ops behind a cached bool when off) |
 | `src/native_renderer/state_decoder.{h,cpp}` | `D3DDevice` big-endian shadow-register decoder into `RegisterFile`, host RT format mapping, and `SystemConstants` builder |
-| `src/native_renderer/buffer_manager.{h,cpp}` | Per-submission ring buffer (`BufferManager`) for vertex streams, converted/expanded index buffers, and constant UBOs |
+| `src/native_renderer/buffer_manager.{h,cpp}` | Per-submission ring buffer (`BufferManager`) for vertex streams, converted/expanded index buffers, and constant UBOs. Vertex ranges referenced by a draw are copied into the top of the ring (downwards) and de-duplicated per submission, so a stream only copies the bytes between the smallest and largest index |
 | `src/native_renderer/render_target_manager.{h,cpp}` | Host color and depth/stencil EDRAM render target image cache (`RenderTargetManager`; 2048-tile EDRAM range/ownership tracker, one-shot alias pair logging and shutdown summary, host-side color/depth 1x↔MSAA and same-layout format-reinterpretation ownership transfers via `--ssx_native_edram_transfers`, and `FindNewerColorAlias` for 1x→MSAA color resolve blits) |
 | `src/native_renderer/alias_transfer_shaders.h` | Precompiled SPIR-V fullscreen vertex shader and 1x/MSAA color, depth, and stencil-bit fragment shaders for `RenderTargetManager` EDRAM ownership transfers |
 | `src/native_renderer/pipeline_cache.{h,cpp}` | Descriptor set/pipeline layouts, SPIR-V `VkShaderModule`, `VkSampler`, and graphics `VkPipeline` cache |
@@ -83,7 +84,7 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--ssx_native_draw_log_start_seconds`, `--ssx_native_draw_log_stride`,
   `--ssx_native_edram_transfers`, `--ssx_native_resolve_dump`,
   `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_texture_watch`,
-  `--ssx_native_texture_stats`, `--ssx_native_vs_patch_test`.
+  `--ssx_native_texture_stats`, `--ssx_native_vs_patch_test`, `--ssx_native_perf_stats`.
 - `tools/compare_shots.ps1 -Reference <xenos shots dir> -Test <native shots dir>` pairs
   `cp_<name>.png` checkpoints by exact file name first, then `shot_NNNNs.png` by timestamp
   (±`-MaxSkew` s), prints SSIM / mean abs diff / R-B-swap hint per pair (`Kind` =
@@ -146,6 +147,37 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
 - Example (auto): `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Seconds 60 -ExtraArgs "--ssx_renderer=native"`
 - Example (scripted checkpoints): `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Script tools\scripts\menu_tour.txt -ScreenshotEvery 0 -ExtraArgs "--ssx_renderer=native"`
 - The game window (class `SDL_app`) must be able to take foreground focus; keep the desktop idle while it runs.
+
+### Native renderer performance
+
+- Guest-thread draw cost is the frame-rate limit in races, so the native renderer keeps
+  per-draw CPU work low and has an instrumentation switch:
+  `--ssx_native_perf_stats` (default `false`) logs three lines once per second:
+  1. `fps`, draws per frame (hook calls and completed), clears/resolves/submissions per
+     frame, render passes, textures per draw, vertex/index/constant KiB per frame.
+  2. Frame time vs time inside our hooks (draw hooks, clear, resolve, swap, fence waits)
+     and µs per draw.
+  3. Per-stage µs per draw: `mutex`, `const_sync`, `decode`, `shader`, `rt`, `tex`,
+     `samp`, `desc`, `vtx`, `idx`, `cpack`, `cupload`, `pipe`, `begin_rt`, `record`,
+     `other` (draw-hook time not charged to a named stage). A fourth line reports vertex
+     streams/frame (and how many copied only the referenced index range), the whole-buffer
+     equivalent and VB/IB/texture lock notifications.
+- Measurement recipe (automated run; the helicopter interior at ~55-90 s settles at
+  ~150-170 draws/frame, the race after ~90 s at ~1000+):
+  `tools\run_ssx_auto.ps1 -Seconds 150 -MenuSeconds 200 -ExtraArgs "--ssx_renderer=native --ssx_present_interval=1 --video_mode_refresh_rate=480 --ssx_native_perf_stats=true --log_file=<out>\run.log"`.
+  Compare with `Guest FPS:` lines from a run with the cvar off (the instrumentation
+  itself costs a few hundred ns per draw).
+- Costs reduced or removed in the draw path (measured with `--ssx_native_perf_stats`):
+  the shadow register block is still decoded per draw, but that only costs ~0.1 µs, so it
+  was left alone; the wins came from caching per-draw pipeline/descriptor/dynamic state
+  (cached in `RecordedDrawState` until the render pass changes), deduplicating descriptor
+  set allocation + `vkUpdateDescriptorSets` for identical texture bindings
+  (`texture_set_cache_`, keyed by layout + views + samplers and cleared per submission),
+  copying only the byte span of each vertex buffer that the draw's index range references
+  (`AllocateTop` + `UploadGuestRange`, de-duplicated per submission) instead of whole
+  buffers, branch-free index conversion (`CopyIndicesLinear`), a texture fetch decode fast
+  path (`TextureManager` cache keyed on the 6-dword fetch constant), and a
+  `write_seq_counter_` shortcut for the 2048-tile `NeedsSync` scan (`no_sync_seq`).
 
 ## Conventions
 

@@ -151,6 +151,11 @@ struct RenderTarget {
   uint64_t write_seq = 0;
   // Latest EDRAM write_seq already reflected in this host image per global EDRAM tile.
   std::array<uint64_t, rex::graphics::xenos::kEdramTileCount> synced_tile_seq{};
+  // RenderTargetManager::write_seq_counter_ value at which NeedsSync() last found nothing to
+  // sync. Tile ownership only changes together with a counter bump (MarkTilesWritten /
+  // clears; transfers and resets only clear the need), so an equal counter means "still in
+  // sync" without rescanning every tile.
+  mutable uint64_t no_sync_seq = UINT64_MAX;
 };
 
 inline HostRect2D ScaleGuestRectToRenderTarget(const RenderTarget& rt, int32_t guest_x1,

@@ -413,6 +413,16 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
   - `--ssx_resolution_scale=N` (2× = `2240×1168` internal / `2560×1440` output, 3×, etc.) across `RenderTargetManager`, `Resolve`, `SpirvShaderTranslator`, and `SystemConstants::textures_resolution_scaled`.
   - Background `.fxo` shader pre-warmer reading the user's `bootcache.big` + `cache1.big` into the persistent shader/pipeline cache.
   - MoltenVK / Apple Silicon optimizations: audit render-pass `LOAD_OP_CLEAR`/`STORE_OP_DONT_CARE` on depth/MSAA attachments, descriptor-set reuse, upload buffer sizing, and `PhysicalRangeWatcher` page-fault counts on 16 KiB pages.
+- **Implemented (Windows Vulkan, 1×, RTX 4070):** `--ssx_native_perf_stats` reports the
+  guest-thread cost per second with a per-stage µs/draw breakdown. On the automated race
+  (~1200 draws/frame) the draw hook went from ~7.9 to ~2.9 µs/draw and the guest frame
+  rate from ~85-93 to ~114-119 fps; the remaining frame time is split evenly between the
+  hooks and guest/driver work outside them. The wins were per-pass caching of pipeline,
+  descriptor-set and dynamic state, descriptor-set reuse for identical texture bindings,
+  copying only the vertex bytes a draw's index range references, linear index conversion,
+  a fetch-constant texture resolve cache, and a sequence-counter shortcut for the EDRAM
+  `NeedsSync` scan. The hook cost is below the ~8 µs/draw budget, so recording Vulkan
+  commands on a worker thread is not required at 1× on this hardware.
 - **Exit criteria:**
   1. **Windows Vulkan:** Locked 120 fps at 1× and ≥100 fps (target 120 fps) at 2× QHD in races.
   2. **macOS Apple Silicon (MoltenVK):** ≥2× frame-rate improvement over `rexgpu-xenos` at 1× (target locked 60+ fps in races) and clean 2× scaling with zero visual regressions vs M3.

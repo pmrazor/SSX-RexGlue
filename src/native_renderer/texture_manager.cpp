@@ -766,6 +766,7 @@ void TextureManager::Shutdown() {
     DestroyEntryResources(entry);
   }
   textures_.clear();
+  fast_resolve_.fill({});
 
   for (DeferredDestroyBuffer& buf : deferred_destroy_buffers_) {
     rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, buf.buffer);
@@ -2566,12 +2567,42 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
                                                    VkCommandBuffer external_cmd,
                                                    uint64_t external_submission) {
   TextureHandle out{};
+  if (!initialized_ || !vulkan_device_ || !submission_tracker_) {
+    std::lock_guard stats_lock(stats_mutex_);
+    ++total_resolve_calls_;
+    return out;
+  }
+
+  static_assert(sizeof(xenos::xe_gpu_texture_fetch_t) == sizeof(uint32_t) * 6);
+  std::array<uint32_t, 6> fetch_dwords;
+  std::memcpy(fetch_dwords.data(), &fetch, sizeof(fetch_dwords));
+  FastResolveEntry& fast =
+      fast_resolve_[uint32_t(XXH3_64bits(fetch_dwords.data(), sizeof(fetch_dwords))) &
+                    (kFastResolveCacheSize - 1u)];
+  if (fast.entry && fast.dwords == fetch_dwords) {
+    // Same conditions under which the full path below neither uploads nor rehashes.
+    const TextureEntry& e = *fast.entry;
+    if (e.uploaded && !e.invalidated && e.gpu_resident == fast.gpu_resident &&
+        e.resolved_rb_swapped == fast.resolved_rb_swapped && e.image == fast.handle.image) {
+      bool clean = e.gpu_resident;
+      if (!clean) {
+        clean = invalidation_handle_ != nullptr
+                    ? (e.watched &&
+                       write_epoch_.load(std::memory_order_acquire) == e.checked_epoch)
+                    : e.last_validated_frame == current_frame_;
+      }
+      if (clean) {
+        std::lock_guard stats_lock(stats_mutex_);
+        ++total_resolve_calls_;
+        ++total_cache_hits_;
+        ++total_fast_hits_;
+        return fast.handle;
+      }
+    }
+  }
   {
     std::lock_guard stats_lock(stats_mutex_);
     ++total_resolve_calls_;
-  }
-  if (!initialized_ || !vulkan_device_ || !submission_tracker_) {
-    return out;
   }
 
   TextureKey key;
@@ -2746,6 +2777,13 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
   out.tiled = key.tiled != 0;
   out.is_valid = (out.image != VK_NULL_HANDLE) &&
                  (out.view_unsigned != VK_NULL_HANDLE || out.view_signed != VK_NULL_HANDLE);
+  if (out.is_valid && entry->uploaded && !entry->invalidated) {
+    fast.dwords = fetch_dwords;
+    fast.entry = entry;
+    fast.handle = out;
+    fast.gpu_resident = entry->gpu_resident;
+    fast.resolved_rb_swapped = entry->resolved_rb_swapped;
+  }
   return out;
 }
 
@@ -3669,9 +3707,9 @@ void TextureManager::LogSummary() const {
     return;
   }
   REXLOG_INFO(
-      "TextureManager summary: resolve_calls={}, cache_hits={}, hash_reuploads={}, "
-      "identical_skips={}, invalid_fetch={}, upload_failures={}",
-      total_resolve_calls_, total_cache_hits_, total_reuploads_hash_changed_,
+      "TextureManager summary: resolve_calls={}, cache_hits={} (fast_path={}), "
+      "hash_reuploads={}, identical_skips={}, invalid_fetch={}, upload_failures={}",
+      total_resolve_calls_, total_cache_hits_, total_fast_hits_, total_reuploads_hash_changed_,
       total_identical_skips_, total_invalid_fetch_, total_upload_failures_);
   for (uint32_t i = 0; i < 64u; ++i) {
     if (distinct_by_format_[i] == 0 && uploads_by_format_[i] == 0) {

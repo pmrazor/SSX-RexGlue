@@ -5,6 +5,10 @@
 #
 # Path (fresh profile): title -> START -> autosave notice (A) -> online notice (A)
 # -> SSX HOME globe -> World Tour tutorial pages -> intro cutscene (in-engine 3D).
+# The path depends on the save profile: once the World Tour tutorial is done, the same
+# steps reach the zoomed region globe (wt_tutorial1), a region transition (wt_tutorial2)
+# and the 3D Rockies peak map (cutscene_*). Always take the xenos reference with the
+# same profile state as the native run.
 # Waits are generous so each checkpoint is taken on a settled screen.
 
 wait 20

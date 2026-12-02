@@ -197,8 +197,9 @@ void NativeRenderer::DrawIndexed(uint8_t* base, uint32_t dev, uint32_t prim, int
   req.base_vertex = base_vertex;
   req.start = start_index;
   req.count = index_count;
+  const uint64_t enter_ns = perf_on_ ? PerfNowNs() : 0;
   std::lock_guard lock(gpu_mutex_);
-  ExecuteDrawLocked(req);
+  ExecuteDrawLocked(req, enter_ns);
 }
 
 void NativeRenderer::DrawAuto(uint8_t* base, uint32_t dev, uint32_t prim, uint32_t start_vertex,
@@ -211,8 +212,9 @@ void NativeRenderer::DrawAuto(uint8_t* base, uint32_t dev, uint32_t prim, uint32
   req.base_vertex = int32_t(start_vertex);
   req.start = start_vertex;
   req.count = vertex_count;
+  const uint64_t enter_ns = perf_on_ ? PerfNowNs() : 0;
   std::lock_guard lock(gpu_mutex_);
-  ExecuteDrawLocked(req);
+  ExecuteDrawLocked(req, enter_ns);
 }
 
 void NativeRenderer::DrawUP(uint8_t* base, uint32_t dev, uint32_t prim, uint32_t vertex_count,
@@ -225,8 +227,9 @@ void NativeRenderer::DrawUP(uint8_t* base, uint32_t dev, uint32_t prim, uint32_t
   req.count = vertex_count;
   req.up_data = data_addr;
   req.up_stride = stride;
+  const uint64_t enter_ns = perf_on_ ? PerfNowNs() : 0;
   std::lock_guard lock(gpu_mutex_);
-  ExecuteDrawLocked(req);
+  ExecuteDrawLocked(req, enter_ns);
 }
 
 bool NativeRenderer::ShouldLogDrawsLocked() const {
@@ -239,7 +242,22 @@ bool NativeRenderer::ShouldLogDrawsLocked() const {
   return offset % stride == 0 && offset / stride < uint64_t(frames);
 }
 
-void NativeRenderer::ExecuteDrawLocked(const DrawRequest& req) {
+void NativeRenderer::ExecuteDrawLocked(const DrawRequest& req, uint64_t enter_ns) {
+  struct HookTimer {
+    NativeRenderer& r;
+    uint64_t enter_ns;
+    ~HookTimer() {
+      if (r.perf_on_) {
+        r.perf_.draw_hook_ns += PerfNowNs() - enter_ns;
+        ++r.perf_.draw_calls;
+      }
+    }
+  } hook_timer{*this, enter_ns};
+  if (perf_on_) {
+    perf_.stage_ns[size_t(PerfStage::kMutexWait)].fetch_add(PerfNowNs() - enter_ns,
+                                                            std::memory_order_relaxed);
+  }
+  PerfLap lap(perf_on_, perf_);
   ++stats_.draws_total;
   ++stats_.prim_counts[uint32_t(req.prim) & 31u];
   ++frame_draws_;
@@ -247,6 +265,7 @@ void NativeRenderer::ExecuteDrawLocked(const DrawRequest& req) {
   if (req.base && IsPlausibleGuestAddr(dev)) {
     SyncDirtyFloatConstants(req.base, dev);
   }
+  lap.Mark(PerfStage::kConstSync);
   if (!initialized_ || !draws_supported_ || !REXCVAR_GET(ssx_native_draws) || !req.base ||
       !req.count) {
     return;
@@ -269,12 +288,14 @@ void NativeRenderer::ExecuteDrawLocked(const DrawRequest& req) {
     const DrawResult result = TryDrawLocked(req, dev);
     if (result == DrawResult::kOutOfSpace) {
       if (attempt == 0) {
+        ++perf_.oos_submits;
         SubmitLocked();
         continue;
       }
       ++stats_.draws_out_of_space;
     } else if (result == DrawResult::kDone) {
       ++stats_.draws_done;
+      ++perf_.draws_done;
     } else if (result == DrawResult::kFailed) {
       ++stats_.draws_failed;
     }
@@ -368,6 +389,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   const auto& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   const bool log_draw = ShouldLogDrawsLocked();
+  PerfLap lap(perf_on_, perf_);
 
   if (!IsPrimitiveSupported(req.prim)) {
     ++stats_.draws_unsupported_prim;
@@ -379,6 +401,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   }
 
   sd.Load(base, dev);
+  lap.Mark(PerfStage::kStateDecode);
 
   std::optional<uint8_t> override_stride;
   if (req.kind == DrawKind::kUP) {
@@ -390,6 +413,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
     ++stats_.draws_no_shader;
     return DrawResult::kSkipped;
   }
+  lap.Mark(PerfStage::kShaderResolve);
 
   // Index buffer header (needed for the index size in VGT_DRAW_INITIATOR).
   bool index_32bit = false;
@@ -411,6 +435,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   sd.SetDrawRegisters(req.prim, index_32bit, vertex_base_index, vs.sq_program_cntl,
                       vs.sq_context_misc, vs.sq_interpolator_cntl);
   const rex::graphics::RegisterFile& regs = sd.regs();
+  lap.Mark(PerfStage::kStateDecode);
 
   const bool primitive_polygonal = draw_util::IsPrimitivePolygonal(regs);
   if (!draw_util::IsRasterizationPotentiallyDone(regs, primitive_polygonal)) {
@@ -427,9 +452,11 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
     return DrawResult::kSkipped;
   }
 
+  lap.Mark(PerfStage::kDrawOther);
   if (!BeginCommandsLocked()) {
     return DrawResult::kFailed;
   }
+  lap.Mark(PerfStage::kDrawOther);
   SubmissionSlot& slot = slots_[current_slot_];
   VkCommandBuffer cmd = slot.cmd;
 
@@ -439,6 +466,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
     ++stats_.draws_no_rasterization;
     return DrawResult::kSkipped;
   }
+  lap.Mark(PerfStage::kRenderTargets);
 
   // --- Textures and samplers -------------------------------------------------
   struct StageBindings {
@@ -464,6 +492,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       sys_in.texture_swizzled_signs[tb.fetch_constant] = texture_util::SwizzleSigns(fetch);
       VkImageView view = VK_NULL_HANDLE;
       TextureHandle h = texture_manager_->ResolveFetchConstant(fetch, cmd, open_submission_);
+      ++perf_.texture_bindings;
       if (log_draw) {
         REXLOG_INFO(
             "  tex {} fc{} base=0x{:08X} fmt={} dim={} {}x{} mips={} exp_adj={} signs={}{}{}{} "
@@ -530,6 +559,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       stage_bindings[s].images.push_back(
           {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
     }
+    lap.Mark(PerfStage::kTextures);
     for (const auto& sb : shader->GetSamplerBindingsAfterTranslation()) {
       const xenos::xe_gpu_texture_fetch_t fetch = sd.GetTextureFetch(sb.fetch_constant);
       const VkSampler sampler = pipeline_cache_->GetSampler(BuildSamplerKey(fetch, sb, props));
@@ -538,6 +568,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       }
       stage_bindings[s].samplers.push_back({sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
     }
+    lap.Mark(PerfStage::kSamplers);
   }
   sys_in.used_texture_mask = used_texture_mask;
 
@@ -555,6 +586,26 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       continue;
     }
     VkDescriptorSetLayout set_layout = s ? layout->textures_pixel : layout->textures_vertex;
+    // Reuse an identical set written earlier in this submission.
+    std::array<uint64_t, 1 + 2 * 32> content;
+    const size_t content_count = 1 + b.images.size() + b.samplers.size();
+    uint64_t content_hash = 0;
+    bool cacheable = content_count <= content.size();
+    if (cacheable) {
+      size_t n = 0;
+      content[n++] = uint64_t(set_layout);
+      for (const VkDescriptorImageInfo& ii : b.images) {
+        content[n++] = uint64_t(ii.imageView);
+      }
+      for (const VkDescriptorImageInfo& ii : b.samplers) {
+        content[n++] = uint64_t(ii.sampler);
+      }
+      content_hash = XXH3_64bits(content.data(), n * sizeof(uint64_t));
+      if (auto it = texture_set_cache_.find(content_hash); it != texture_set_cache_.end()) {
+        texture_sets[s] = it->second;
+        continue;
+      }
+    }
     VkDescriptorSetAllocateInfo alloc_info{};
     alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     alloc_info.descriptorPool = slot.transient_pool;
@@ -585,12 +636,119 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       w.pImageInfo = b.samplers.data();
     }
     dfn.vkUpdateDescriptorSets(device, write_count, writes, 0, nullptr);
+    if (cacheable) {
+      texture_set_cache_.emplace(content_hash, texture_sets[s]);
+    }
+  }
+  lap.Mark(PerfStage::kDescriptors);
+
+  // --- Indices -----------------------------------------------------------------
+  IndexConversionResult conv;
+  bool host_indexed = false;
+  VkDeviceSize index_offset = 0;
+  if (req.kind == DrawKind::kIndexed) {
+    const auto mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+    const xenos::Endian endian = xenos::Endian((ib_common >> 29) & 3u);
+    const uint32_t phys =
+        GuestToPhysical(ib_addr) + req.start * (index_32bit ? 4u : 2u);
+    const uint32_t capacity = GetConvertedIndexCapacity(req.prim, req.count);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(
+        buffer_manager_->Allocate(std::max(capacity, 1u) * 4u, 4, index_offset));
+    if (!dst) {
+      return DrawResult::kOutOfSpace;
+    }
+    const uint8_t* src = memory_->TranslatePhysical<const uint8_t*>(phys);
+    conv = ConvertGuestIndices(src, index_32bit, endian, req.count, req.prim,
+                               mode_cntl.multi_prim_ib_ena != 0,
+                               regs[rex::graphics::XE_GPU_REG_VGT_MULTI_PRIM_IB_RESET_INDX], dst);
+    host_indexed = true;
+  } else if (PrimitiveNeedsHostIndices(req.prim)) {
+    const uint32_t capacity = GetConvertedIndexCapacity(req.prim, req.count);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(
+        buffer_manager_->Allocate(std::max(capacity, 1u) * 4u, 4, index_offset));
+    if (!dst) {
+      return DrawResult::kOutOfSpace;
+    }
+    conv = GenerateAutoIndices(req.count, req.prim, dst);
+    host_indexed = true;
+  } else {
+    conv.host_index_count = req.count;
+    conv.host_prim = req.prim;
+    conv.min_index = 0;
+    conv.max_index = req.count - 1u;
+  }
+  if (host_indexed) {
+    perf_.index_bytes += uint64_t(conv.host_index_count) * 4u;
+  }
+  lap.Mark(PerfStage::kIndexConvert);
+  if (!conv.host_index_count) {
+    return DrawResult::kSkipped;
+  }
+  ++stats_.host_topology_counts[uint32_t(HostTopology(conv.host_prim)) & 31u];
+  if (conv.restart) {
+    ++stats_.restart_draws;
+  }
+  if (conv.reset_index_seen) {
+    ++stats_.reset_index_seen_draws;
   }
 
   // --- Vertex data --------------------------------------------------------------
   const auto& vs_map = vs.shader->constant_register_map();
   VkDeviceSize up_offset = UINT64_MAX;
   uint32_t up_bytes = 0;
+  // Guest vertices [vertex_min, vertex_max] referenced by this draw: the translated VS
+  // fetches clamp(index + vertex_base_index, VGT_MIN_VTX_INDX, VGT_MAX_VTX_INDX), so only
+  // that part of each vertex buffer has to be copied into the ring.
+  bool have_vertex_range = false;
+  uint32_t vertex_min = 0, vertex_max = 0;
+  if (conv.min_index <= conv.max_index) {
+    const int64_t lo = int64_t(conv.min_index) + vertex_base_index;
+    const int64_t hi = int64_t(conv.max_index) + vertex_base_index;
+    if (lo >= 0 && hi <= int64_t(UINT32_MAX)) {
+      const uint32_t max_reg = regs[rex::graphics::XE_GPU_REG_VGT_MAX_VTX_INDX];
+      const uint32_t clamp_max = max_reg ? max_reg : 0xFFFFFFu;
+      const uint32_t clamp_min =
+          std::min(regs[rex::graphics::XE_GPU_REG_VGT_MIN_VTX_INDX], clamp_max);
+      vertex_min = std::clamp(uint32_t(lo), clamp_min, clamp_max);
+      vertex_max = std::clamp(uint32_t(hi), clamp_min, clamp_max);
+      have_vertex_range = true;
+    }
+  }
+  // Byte range [start, end) of the buffer behind fetch constant `fc` read for vertices
+  // [vertex_min, vertex_max], or false if a fetch of `fc` isn't indexed by the plain vertex
+  // index (r0.x) and therefore can't be bounded.
+  auto GetVertexFetchByteRange = [&](uint32_t fc, uint32_t& start, uint32_t& end) -> bool {
+    int64_t lo = INT64_MAX, hi = INT64_MIN;
+    for (const auto& vb : vs.shader->vertex_bindings()) {
+      if (vb.fetch_constant != fc) {
+        continue;
+      }
+      for (const auto& attr : vb.attributes) {
+        const auto& fi = attr.fetch_instr;
+        const auto& op = fi.operands[0];
+        if (op.storage_source != rex::graphics::InstructionStorageSource::kRegister ||
+            op.storage_index != 0 ||
+            op.storage_addressing_mode !=
+                rex::graphics::InstructionStorageAddressingMode::kAbsolute ||
+            op.is_negated || op.is_absolute_value ||
+            op.GetComponent(0) != rex::graphics::SwizzleSource::kX) {
+          return false;
+        }
+        const int64_t s0 = std::min<int64_t>(fi.attributes.stride, vb.stride_words);
+        const int64_t s1 = std::max<int64_t>(fi.attributes.stride, vb.stride_words);
+        const int64_t offset = fi.attributes.offset;
+        lo = std::min(lo, int64_t(vertex_min) * s0 + offset);
+        // + 4 dwords: the largest vertex format element.
+        hi = std::max(hi, int64_t(vertex_max) * s1 + offset + 4);
+      }
+    }
+    if (lo > hi || lo < 0 || hi * 4 > int64_t(UINT32_MAX)) {
+      return false;
+    }
+    start = uint32_t(lo * 4);
+    end = uint32_t(hi * 4);
+    return true;
+  };
   for (uint32_t i = 0; i < 3; ++i) {
     uint32_t bits = vs_map.vertex_fetch_bitmap[i];
     uint32_t j;
@@ -627,7 +785,18 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
         VkDeviceSize off = 0;
         if (bytes) {
           const uint8_t* src = memory_->TranslatePhysical<const uint8_t*>(phys);
-          if (!buffer_manager_->UploadGuestPhysical(src, phys, bytes, off)) {
+          uint32_t range_start = 0, range_end = 0;
+          ++perf_.vertex_streams;
+          perf_.vertex_full_bytes += bytes;
+          if (have_vertex_range &&
+              GetVertexFetchByteRange(vfetch_index, range_start, range_end) &&
+              range_start < bytes) {
+            range_end = std::min(range_end, bytes);
+            ++perf_.vertex_range_streams;
+            if (!buffer_manager_->UploadGuestRange(src, phys, range_start, range_end, off)) {
+              return DrawResult::kOutOfSpace;
+            }
+          } else if (!buffer_manager_->UploadGuestPhysical(src, phys, bytes, off)) {
             return DrawResult::kOutOfSpace;
           }
         }
@@ -637,49 +806,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
     }
   }
 
-  // --- Indices -----------------------------------------------------------------
-  IndexConversionResult conv;
-  bool host_indexed = false;
-  VkDeviceSize index_offset = 0;
-  if (req.kind == DrawKind::kIndexed) {
-    const auto mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
-    const xenos::Endian endian = xenos::Endian((ib_common >> 29) & 3u);
-    const uint32_t phys =
-        GuestToPhysical(ib_addr) + req.start * (index_32bit ? 4u : 2u);
-    const uint32_t capacity = GetConvertedIndexCapacity(req.prim, req.count);
-    uint32_t* dst = reinterpret_cast<uint32_t*>(
-        buffer_manager_->Allocate(std::max(capacity, 1u) * 4u, 4, index_offset));
-    if (!dst) {
-      return DrawResult::kOutOfSpace;
-    }
-    const uint8_t* src = memory_->TranslatePhysical<const uint8_t*>(phys);
-    conv = ConvertGuestIndices(src, index_32bit, endian, req.count, req.prim,
-                               mode_cntl.multi_prim_ib_ena != 0,
-                               regs[rex::graphics::XE_GPU_REG_VGT_MULTI_PRIM_IB_RESET_INDX], dst);
-    host_indexed = true;
-  } else if (PrimitiveNeedsHostIndices(req.prim)) {
-    const uint32_t capacity = GetConvertedIndexCapacity(req.prim, req.count);
-    uint32_t* dst = reinterpret_cast<uint32_t*>(
-        buffer_manager_->Allocate(std::max(capacity, 1u) * 4u, 4, index_offset));
-    if (!dst) {
-      return DrawResult::kOutOfSpace;
-    }
-    conv = GenerateAutoIndices(req.count, req.prim, dst);
-    host_indexed = true;
-  } else {
-    conv.host_index_count = req.count;
-    conv.host_prim = req.prim;
-  }
-  if (!conv.host_index_count) {
-    return DrawResult::kSkipped;
-  }
-  ++stats_.host_topology_counts[uint32_t(HostTopology(conv.host_prim)) & 31u];
-  if (conv.restart) {
-    ++stats_.restart_draws;
-  }
-  if (conv.reset_index_seen) {
-    ++stats_.reset_index_seen_draws;
-  }
+  lap.Mark(PerfStage::kVertexUpload);
 
   // --- Constants ---------------------------------------------------------------
   draw_util::ViewportInfo viewport_info;
@@ -694,8 +821,9 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   SpirvShaderTranslator::SystemConstants system_constants;
   sd.BuildSystemConstants(sys_in, system_constants);
 
-  std::array<float, 256 * 4> float_vs{};
-  std::array<float, 256 * 4> float_ps{};
+  // Only the first float_*_count vec4s are written and uploaded.
+  std::array<float, 256 * 4> float_vs;
+  std::array<float, 256 * 4> float_ps;
   uint32_t float_vs_count = 0, float_ps_count = 0;
   {
     std::lock_guard const_lock(const_mutex_);
@@ -708,34 +836,45 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       }
       const auto& map = shader->constant_register_map();
       uint32_t count = 0;
-      auto emit = [&](uint32_t reg_index) {
-        const float* src = bank[reg_index].data();
-        if (literals) {
-          for (const LiteralConstantSpan& span : *literals) {
-            const uint32_t start = span.start_vec4_reg >= literal_base
-                                       ? span.start_vec4_reg - literal_base
-                                       : UINT32_MAX;
-            const uint32_t span_count = uint32_t(span.values.size() / 4u);
-            if (start != UINT32_MAX && reg_index >= start && reg_index < start + span_count) {
-              src = &span.values[(reg_index - start) * 4u];
-              break;
-            }
-          }
-        }
-        std::memcpy(&out[count * 4u], src, 4 * sizeof(float));
-        ++count;
-      };
       if (map.float_dynamic_addressing) {
-        for (uint32_t r = 0; r < 256; ++r) {
-          emit(r);
-        }
+        std::memcpy(out.data(), bank.data(), sizeof(float) * 4 * 256);
+        count = 256;
       } else {
         for (uint32_t i = 0; i < 4; ++i) {
           uint64_t bits = map.float_bitmap[i];
           uint32_t index;
           while (rex::bit_scan_forward(bits, &index)) {
             bits &= ~(uint64_t(1) << index);
-            emit(i * 64u + index);
+            std::memcpy(&out[count * 4u], bank[i * 64u + index].data(), 4 * sizeof(float));
+            ++count;
+          }
+        }
+      }
+      if (literals) {
+        // Literal (shader-embedded) constants override the bank; where spans overlap the
+        // first one wins, so apply them in reverse order.
+        for (auto it = literals->rbegin(); it != literals->rend(); ++it) {
+          const LiteralConstantSpan& span = *it;
+          if (span.start_vec4_reg < literal_base) {
+            continue;
+          }
+          const uint32_t start = span.start_vec4_reg - literal_base;
+          const uint32_t span_count = uint32_t(span.values.size() / 4u);
+          for (uint32_t k = 0; k < span_count && start + k < 256u; ++k) {
+            const uint32_t reg_index = start + k;
+            uint32_t pos = reg_index;
+            if (!map.float_dynamic_addressing) {
+              const uint32_t word = reg_index >> 6;
+              const uint64_t bit = uint64_t(1) << (reg_index & 63u);
+              if (!(map.float_bitmap[word] & bit)) {
+                continue;
+              }
+              pos = uint32_t(std::popcount(map.float_bitmap[word] & (bit - 1u)));
+              for (uint32_t w = 0; w < word; ++w) {
+                pos += uint32_t(std::popcount(map.float_bitmap[w]));
+              }
+            }
+            std::memcpy(&out[pos * 4u], &span.values[k * 4u], 4 * sizeof(float));
           }
         }
       }
@@ -743,7 +882,17 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
     };
     float_vs_count = pack(vs.shader, vs_float_consts_, vs.literal_constants, 0, float_vs);
     float_ps_count = pack(ps.shader, ps_float_consts_, ps.literal_constants, 256, float_ps);
+    // A stage with no float constants still uploads one placeholder vec4 (the descriptor
+    // range can't be empty); keep that value deterministic so the upload de-dup works.
+    if (float_vs_count == 0) {
+      std::fill_n(float_vs.data(), 4, 0.0f);
+    }
+    if (float_ps_count == 0) {
+      std::fill_n(float_ps.data(), 4, 0.0f);
+    }
   }
+
+  lap.Mark(PerfStage::kConstantPack);
 
   uint32_t dynamic_offsets[SpirvShaderTranslator::kConstantBufferCount] = {};
   if (!UploadConstantLocked(constant_caches_[SpirvShaderTranslator::kConstantBufferSystem],
@@ -763,6 +912,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
                             dynamic_offsets[SpirvShaderTranslator::kConstantBufferFetch])) {
     return DrawResult::kOutOfSpace;
   }
+  lap.Mark(PerfStage::kConstantUpload);
 
   // --- Pipeline ------------------------------------------------------------------
   PipelineKey key;
@@ -843,6 +993,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   if (pipeline == VK_NULL_HANDLE) {
     return DrawResult::kFailed;
   }
+  lap.Mark(PerfStage::kPipeline);
 
   // --- Record ------------------------------------------------------------------
   const auto stencil_front = regs.Get<reg::RB_STENCILREFMASK>();
@@ -877,20 +1028,49 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   }
   const AliasOp color_op =
       full_color_overwrite ? AliasOp::kDrawPossibleOverwrite : AliasOp::kDrawRead;
+  lap.Mark(PerfStage::kRecord);
   if (!BeginRenderingLocked(color_rt, color_rt != nullptr, color_op, depth_rt, depth_written,
                             stencil_written)) {
     return DrawResult::kFailed;
   }
-  dfn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-  const VkDescriptorSet sets01[2] = {slot.shared_memory_set, slot.constants_set};
-  dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout->layout, 0, 2, sets01,
-                              SpirvShaderTranslator::kConstantBufferCount, dynamic_offsets);
+  lap.Mark(PerfStage::kBeginRendering);
+  RecordedDrawState& rec = recorded_;
+  if (!rec.valid) {
+    rec = RecordedDrawState{};
+  }
+  if (!rec.valid || rec.pipeline != pipeline) {
+    dfn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    rec.pipeline = pipeline;
+  }
+  const bool layout_changed = !rec.valid || rec.layout != layout->layout;
+  if (layout_changed ||
+      std::memcmp(rec.dynamic_offsets.data(), dynamic_offsets, sizeof(dynamic_offsets)) != 0) {
+    const VkDescriptorSet sets01[2] = {slot.shared_memory_set, slot.constants_set};
+    dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout->layout, 0, 2,
+                                sets01, SpirvShaderTranslator::kConstantBufferCount,
+                                dynamic_offsets);
+    std::memcpy(rec.dynamic_offsets.data(), dynamic_offsets, sizeof(dynamic_offsets));
+  }
   for (uint32_t s = 0; s < 2; ++s) {
-    if (texture_sets[s] != VK_NULL_HANDLE) {
+    if (texture_sets[s] != VK_NULL_HANDLE &&
+        (layout_changed || rec.texture_sets[s] != texture_sets[s])) {
       dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout->layout,
                                   SpirvShaderTranslator::kDescriptorSetTexturesVertex + s, 1,
                                   &texture_sets[s], 0, nullptr);
     }
+    // A stage without textures keeps whatever was bound; its shaders don't access the set.
+    if (texture_sets[s] != VK_NULL_HANDLE) {
+      rec.texture_sets[s] = texture_sets[s];
+    }
+  }
+  if (layout_changed) {
+    // Sets bound for the previous layout may not be compatible: forget them.
+    for (uint32_t s = 0; s < 2; ++s) {
+      if (texture_sets[s] == VK_NULL_HANDLE) {
+        rec.texture_sets[s] = VK_NULL_HANDLE;
+      }
+    }
+    rec.layout = layout->layout;
   }
 
   VkViewport viewport;
@@ -907,7 +1087,10 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   }
   viewport.minDepth = viewport_info.z_min;
   viewport.maxDepth = viewport_info.z_max;
-  dfn.vkCmdSetViewport(cmd, 0, 1, &viewport);
+  if (!rec.valid || std::memcmp(&rec.viewport, &viewport, sizeof(viewport)) != 0) {
+    dfn.vkCmdSetViewport(cmd, 0, 1, &viewport);
+    rec.viewport = viewport;
+  }
 
   VkRect2D scissor_rect;
   scissor_rect.offset.x = int32_t(std::min(scissor.offset[0], render_area_.extent.width));
@@ -916,7 +1099,10 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       std::min(scissor.extent[0], render_area_.extent.width - uint32_t(scissor_rect.offset.x));
   scissor_rect.extent.height =
       std::min(scissor.extent[1], render_area_.extent.height - uint32_t(scissor_rect.offset.y));
-  dfn.vkCmdSetScissor(cmd, 0, 1, &scissor_rect);
+  if (!rec.valid || std::memcmp(&rec.scissor, &scissor_rect, sizeof(scissor_rect)) != 0) {
+    dfn.vkCmdSetScissor(cmd, 0, 1, &scissor_rect);
+    rec.scissor = scissor_rect;
+  }
 
   float depth_bias_constant = 0.0f, depth_bias_slope = 0.0f;
   if (depth_rt) {
@@ -928,25 +1114,43 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
                                : draw_util::kD3D10PolygonOffsetFactorFloat24;
     depth_bias_slope *= xenos::kPolygonOffsetScaleSubpixelUnit;
   }
-  dfn.vkCmdSetDepthBias(cmd, depth_bias_constant, 0.0f, depth_bias_slope);
+  const float depth_bias[2] = {depth_bias_constant, depth_bias_slope};
+  if (!rec.valid || std::memcmp(rec.depth_bias, depth_bias, sizeof(depth_bias)) != 0) {
+    dfn.vkCmdSetDepthBias(cmd, depth_bias_constant, 0.0f, depth_bias_slope);
+    std::memcpy(rec.depth_bias, depth_bias, sizeof(depth_bias));
+  }
   const float blend_constants[4] = {
       regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_RED), regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_GREEN),
       regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_BLUE), regs.Get<float>(rex::graphics::XE_GPU_REG_RB_BLEND_ALPHA)};
-  dfn.vkCmdSetBlendConstants(cmd, blend_constants);
-  dfn.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil_front.stencilref);
-  dfn.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, stencil_back.stencilref);
-  dfn.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil_front.stencilmask);
-  dfn.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, stencil_back.stencilmask);
-  dfn.vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil_front.stencilwritemask);
-  dfn.vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, stencil_back.stencilwritemask);
+  if (!rec.valid ||
+      std::memcmp(rec.blend_constants, blend_constants, sizeof(blend_constants)) != 0) {
+    dfn.vkCmdSetBlendConstants(cmd, blend_constants);
+    std::memcpy(rec.blend_constants, blend_constants, sizeof(blend_constants));
+  }
+  const uint32_t stencil[6] = {stencil_front.stencilref,       stencil_back.stencilref,
+                               stencil_front.stencilmask,      stencil_back.stencilmask,
+                               stencil_front.stencilwritemask, stencil_back.stencilwritemask};
+  if (!rec.valid || std::memcmp(rec.stencil, stencil, sizeof(stencil)) != 0) {
+    dfn.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil[0]);
+    dfn.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, stencil[1]);
+    dfn.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil[2]);
+    dfn.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, stencil[3]);
+    dfn.vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil[4]);
+    dfn.vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, stencil[5]);
+    std::memcpy(rec.stencil, stencil, sizeof(stencil));
+  }
+  rec.valid = true;
 
   if (host_indexed) {
-    dfn.vkCmdBindIndexBuffer(cmd, buffer_manager_->current_buffer(), index_offset,
-                             VK_INDEX_TYPE_UINT32);
-    dfn.vkCmdDrawIndexed(cmd, conv.host_index_count, 1, 0, 0, 0);
+    if (!ring_index_buffer_bound_) {
+      dfn.vkCmdBindIndexBuffer(cmd, buffer_manager_->current_buffer(), 0, VK_INDEX_TYPE_UINT32);
+      ring_index_buffer_bound_ = true;
+    }
+    dfn.vkCmdDrawIndexed(cmd, conv.host_index_count, 1, uint32_t(index_offset >> 2), 0, 0);
   } else {
     dfn.vkCmdDraw(cmd, conv.host_index_count, 1, 0, 0);
   }
+  lap.Mark(PerfStage::kRecord);
 
   if (log_draw) {
     REXLOG_INFO(
@@ -973,8 +1177,10 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
 
 void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_t rect_addr,
                             uint32_t color_addr, float z, uint32_t stencil) {
+  PerfScope perf_scope(perf_on_, perf_, PerfStage::kClear);
   std::lock_guard lock(gpu_mutex_);
   ++stats_.clears;
+  ++perf_.clear_calls;
   if (!initialized_ || !draws_supported_ || !REXCVAR_GET(ssx_native_draws) || !base) {
     return;
   }
@@ -1103,8 +1309,10 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
                              uint32_t dest_texture, uint32_t dest_point_addr, uint32_t level,
                              uint32_t slice, uint32_t clear_color_addr, float clear_z,
                              uint32_t clear_stencil) {
+  PerfScope perf_scope(perf_on_, perf_, PerfStage::kResolve);
   std::lock_guard lock(gpu_mutex_);
   ++stats_.resolves;
+  ++perf_.resolve_calls;
   if (!initialized_ || !draws_supported_ || !REXCVAR_GET(ssx_native_draws) || !base) {
     return;
   }

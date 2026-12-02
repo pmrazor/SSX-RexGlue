@@ -73,17 +73,24 @@ void BufferManager::Shutdown() {
 void BufferManager::BeginSlot(uint32_t slot) {
   current_slot_ = slot;
   current_offset_ = 0;
+  top_offset_ = slot_size_ > kTailReserve ? slot_size_ - kTailReserve : 0;
   dedup_.clear();
   dedup_generation_ = write_generation_.load(std::memory_order_relaxed);
 }
 
 void BufferManager::FlushSlot() {
-  if (coherent_ || slots_.empty() || current_offset_ == 0) {
+  if (coherent_ || slots_.empty()) {
     return;
   }
   const Slot& slot = slots_[current_slot_];
-  rex::ui::vulkan::util::FlushMappedMemoryRange(vulkan_device_, slot.memory, slot.memory_type, 0,
-                                                slot.memory_size, current_offset_);
+  if (top_offset_ < slot_size_ - kTailReserve) {
+    // Top allocations are in use: flush the whole slot.
+    rex::ui::vulkan::util::FlushMappedMemoryRange(vulkan_device_, slot.memory, slot.memory_type,
+                                                  0, slot.memory_size);
+  } else if (current_offset_ != 0) {
+    rex::ui::vulkan::util::FlushMappedMemoryRange(vulkan_device_, slot.memory, slot.memory_type,
+                                                  0, slot.memory_size, current_offset_);
+  }
 }
 
 uint8_t* BufferManager::Allocate(VkDeviceSize size, VkDeviceSize alignment,
@@ -93,11 +100,32 @@ uint8_t* BufferManager::Allocate(VkDeviceSize size, VkDeviceSize alignment,
   }
   alignment = std::max<VkDeviceSize>(alignment, 4);
   const VkDeviceSize offset = (current_offset_ + alignment - 1) / alignment * alignment;
-  if (offset + size + kTailReserve > slot_size_) {
+  if (offset + size > top_offset_) {
     return nullptr;
   }
   current_offset_ = offset + size;
-  high_watermark_ = std::max(high_watermark_, current_offset_);
+  high_watermark_ =
+      std::max(high_watermark_, current_offset_ + (slot_size_ - kTailReserve - top_offset_));
+  offset_out = offset;
+  return slots_[current_slot_].mapping + offset;
+}
+
+uint8_t* BufferManager::AllocateTop(VkDeviceSize size, VkDeviceSize alignment,
+                                    VkDeviceSize& offset_out) {
+  if (slots_.empty()) {
+    return nullptr;
+  }
+  alignment = std::max<VkDeviceSize>(alignment, 4);
+  if (size > top_offset_) {
+    return nullptr;
+  }
+  const VkDeviceSize offset = (top_offset_ - size) / alignment * alignment;
+  if (offset < current_offset_) {
+    return nullptr;
+  }
+  top_offset_ = offset;
+  high_watermark_ =
+      std::max(high_watermark_, current_offset_ + (slot_size_ - kTailReserve - top_offset_));
   offset_out = offset;
   return slots_[current_slot_].mapping + offset;
 }
@@ -128,6 +156,44 @@ bool BufferManager::UploadGuestPhysical(const uint8_t* host_src, uint32_t guest_
   if (size_bytes >= kDedupMinBytes) {
     dedup_.emplace(key, offset_out);
   }
+  return true;
+}
+
+bool BufferManager::UploadGuestRange(const uint8_t* host_buffer, uint32_t guest_phys,
+                                     uint32_t start, uint32_t end,
+                                     VkDeviceSize& base_offset_out) {
+  if (dedup_generation_ != write_generation_.load(std::memory_order_relaxed)) {
+    dedup_.clear();
+    dedup_generation_ = write_generation_.load(std::memory_order_relaxed);
+  }
+  start &= ~3u;
+  // Where a copy of [start, end) would land; if that is below `start`, copy from 0.
+  uint32_t copy_start = start;
+  if (top_offset_ < VkDeviceSize(end - start) ||
+      ((top_offset_ - (end - start)) & ~VkDeviceSize(255u)) < start) {
+    copy_start = 0;
+  }
+  const uint32_t size = end - copy_start;
+  constexpr uint32_t kDedupMinBytes = 64u * 1024u;
+  const uint64_t key = (uint64_t(guest_phys + copy_start) << 32) | size;
+  if (size >= kDedupMinBytes) {
+    if (auto it = dedup_.find(key); it != dedup_.end() && it->second >= copy_start) {
+      base_offset_out = it->second - copy_start;
+      ++dedup_hits_total_;
+      return true;
+    }
+  }
+  VkDeviceSize offset = 0;
+  uint8_t* dst = AllocateTop(size, 256, offset);
+  if (!dst || offset < copy_start) {
+    return false;
+  }
+  std::memcpy(dst, host_buffer + copy_start, size);
+  bytes_uploaded_total_ += size;
+  if (size >= kDedupMinBytes) {
+    dedup_[key] = offset;
+  }
+  base_offset_out = offset - copy_start;
   return true;
 }
 
@@ -189,6 +255,66 @@ bool GuestPrimitiveUsesRestart(xenos::PrimitiveType prim) {
   }
 }
 
+// Straight index copy (no restart handling) specialized per index size / swap mode so the
+// compiler can vectorize the swap and the min / max reduction.
+template <bool kIs32Bit, xenos::Endian kEndian>
+void CopyIndicesLinear(const uint8_t* src, uint32_t count, uint32_t* dst, uint32_t& min_out,
+                       uint32_t& max_out) {
+  uint32_t mn = UINT32_MAX, mx = 0;
+  if constexpr (kIs32Bit) {
+    const auto* s32 = reinterpret_cast<const uint32_t*>(src);
+    for (uint32_t i = 0; i < count; ++i) {
+      uint32_t v;
+      std::memcpy(&v, s32 + i, 4);
+      if constexpr (kEndian == xenos::Endian::k8in16) {
+        v = ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
+      } else if constexpr (kEndian == xenos::Endian::k8in32) {
+        v = __builtin_bswap32(v);
+      } else if constexpr (kEndian == xenos::Endian::k16in32) {
+        v = (v << 16) | (v >> 16);
+      }
+      v &= 0xFFFFFFu;
+      dst[i] = v;
+      mn = std::min(mn, v);
+      mx = std::max(mx, v);
+    }
+  } else {
+    const auto* s16 = reinterpret_cast<const uint16_t*>(src);
+    for (uint32_t i = 0; i < count; ++i) {
+      uint16_t raw;
+      std::memcpy(&raw, s16 + i, 2);
+      uint32_t v = raw;
+      if constexpr (kEndian == xenos::Endian::k8in16 || kEndian == xenos::Endian::k8in32) {
+        v = ((v & 0xFFu) << 8) | (v >> 8);
+      }
+      dst[i] = v;
+      mn = std::min(mn, v);
+      mx = std::max(mx, v);
+    }
+  }
+  min_out = mn;
+  max_out = mx;
+}
+
+template <bool kIs32Bit>
+void CopyIndicesLinear(const uint8_t* src, xenos::Endian endian, uint32_t count, uint32_t* dst,
+                       uint32_t& min_out, uint32_t& max_out) {
+  switch (endian) {
+    case xenos::Endian::k8in16:
+      CopyIndicesLinear<kIs32Bit, xenos::Endian::k8in16>(src, count, dst, min_out, max_out);
+      break;
+    case xenos::Endian::k8in32:
+      CopyIndicesLinear<kIs32Bit, xenos::Endian::k8in32>(src, count, dst, min_out, max_out);
+      break;
+    case xenos::Endian::k16in32:
+      CopyIndicesLinear<kIs32Bit, xenos::Endian::k16in32>(src, count, dst, min_out, max_out);
+      break;
+    default:
+      CopyIndicesLinear<kIs32Bit, xenos::Endian::kNone>(src, count, dst, min_out, max_out);
+      break;
+  }
+}
+
 }  // namespace
 
 bool PrimitiveNeedsHostIndices(xenos::PrimitiveType prim) {
@@ -222,9 +348,15 @@ IndexConversionResult ConvertGuestIndices(const uint8_t* src, bool is_32bit, xen
                        (is_32bit || restart_index <= UINT16_MAX);
   // The 360's GPU only uses the low 24 bits of a 32-bit index. `restart_index`
   // is compared in guest numeric order, like the SDK does after its GpuSwap.
+  uint32_t min_index = UINT32_MAX, max_index = 0;
   auto load = [&](uint32_t i) -> uint32_t {
-    const uint32_t v = SwapIndex(ReadRawIndex(src, is_32bit, i), is_32bit, endian);
-    return is_32bit ? (v & 0xFFFFFFu) : v;
+    uint32_t v = SwapIndex(ReadRawIndex(src, is_32bit, i), is_32bit, endian);
+    v = is_32bit ? (v & 0xFFFFFFu) : v;
+    if (!restart || v != restart_index) {
+      min_index = std::min(min_index, v);
+      max_index = std::max(max_index, v);
+    }
+    return v;
   };
   auto is_reset = [&](uint32_t guest_index) { return restart && guest_index == restart_index; };
   switch (prim) {
@@ -310,6 +442,16 @@ IndexConversionResult ConvertGuestIndices(const uint8_t* src, bool is_32bit, xen
     }
     case xenos::PrimitiveType::kTriangleStrip:
     case xenos::PrimitiveType::kLineStrip: {
+      if (!restart) {
+        if (is_32bit) {
+          CopyIndicesLinear<true>(src, endian, count, dst, min_index, max_index);
+        } else {
+          CopyIndicesLinear<false>(src, endian, count, dst, min_index, max_index);
+        }
+        result.host_index_count = count;
+        result.host_prim = prim;
+        break;
+      }
       // Host strips can use Vulkan primitive restart (UINT32_MAX for 32-bit
       // host indices) instead of splitting the draw.
       for (uint32_t i = 0; i < count; ++i) {
@@ -329,14 +471,18 @@ IndexConversionResult ConvertGuestIndices(const uint8_t* src, bool is_32bit, xen
     default: {
       // List topologies (point/line/triangle lists): pass the indices through
       // unchanged, primitive restart must stay disabled for lists.
-      for (uint32_t i = 0; i < count; ++i) {
-        dst[i] = load(i);
+      if (is_32bit) {
+        CopyIndicesLinear<true>(src, endian, count, dst, min_index, max_index);
+      } else {
+        CopyIndicesLinear<false>(src, endian, count, dst, min_index, max_index);
       }
       result.host_index_count = count;
       result.host_prim = prim;
       break;
     }
   }
+  result.min_index = min_index;
+  result.max_index = max_index;
   return result;
 }
 
@@ -387,6 +533,10 @@ IndexConversionResult GenerateAutoIndices(uint32_t count, xenos::PrimitiveType p
       result.host_prim = prim;
       break;
     }
+  }
+  if (count) {
+    result.min_index = 0;
+    result.max_index = count - 1u;
   }
   return result;
 }

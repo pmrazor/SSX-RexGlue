@@ -414,6 +414,20 @@ class TextureManager {
   std::deque<DeferredDestroyBuffer> deferred_destroy_buffers_;
 
   std::unordered_map<TextureKey, TextureEntry, TextureKey::Hasher> textures_;
+
+  // Direct-mapped cache of recent ResolveFetchConstant results keyed by the raw fetch
+  // constant. The fetch -> TextureKey mapping is pure and entries live until shutdown, so
+  // a hit only has to re-check the entry state that the full path would act on.
+  struct FastResolveEntry {
+    std::array<uint32_t, 6> dwords{};
+    TextureEntry* entry = nullptr;
+    TextureHandle handle{};
+    bool gpu_resident = false;
+    bool resolved_rb_swapped = false;
+  };
+  static constexpr uint32_t kFastResolveCacheSize = 64;
+  std::array<FastResolveEntry, kFastResolveCacheSize> fast_resolve_{};
+  uint64_t total_fast_hits_ = 0;
   uint64_t current_frame_ = 1;
 
   std::function<void()> pre_record_hook_;

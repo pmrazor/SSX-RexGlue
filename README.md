@@ -166,6 +166,13 @@ CPU writes into cached textures via physical-memory write watches; `false` rehas
 every cached texture's guest memory each frame, which is slow),
 `--ssx_native_texture_stats` (with `--ssx_renderer=native`, logs texture validation
 counters once per second),
+`--ssx_native_perf_stats` (with `--ssx_renderer=native`, logs once per second the frame
+rate, draws per frame, guest-thread µs per draw inside the native draw hooks, µs per frame
+spent in those hooks, and a per-stage breakdown — state decode, shader resolve, textures,
+samplers, descriptors, vertex/index conversion, constant packing/upload, pipeline lookup,
+EDRAM/render-target begin, Vulkan command recording, mutex wait, clears, resolves, swap and
+fence waits; off by default, every accumulator is behind a cached bool so the measured
+build is unaffected when it is off),
 `--ssx_native_vs_patch_test` (with `--ssx_renderer=xenos`, verifies byte-for-byte
 parity between the host vertex-fetch/interpolator patcher and guest `d3d9.lib` across
 all draws, reporting match/mismatch counts at shutdown and in `ssx_d3d_trace.txt`),

@@ -28,6 +28,7 @@
 #include <rex/ui/vulkan/submission_tracker.h>
 
 #include "native_renderer/buffer_manager.h"
+#include "native_renderer/perf_stats.h"
 #include "native_renderer/pipeline_cache.h"
 #include "native_renderer/render_target_manager.h"
 #include "native_renderer/shader_manager.h"
@@ -39,6 +40,7 @@ REXCVAR_DECLARE(int32_t, ssx_native_draw_log_start_seconds);
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_stride);
 REXCVAR_DECLARE(std::string, ssx_native_resolve_dump);
 REXCVAR_DECLARE(bool, ssx_native_draws);
+REXCVAR_DECLARE(bool, ssx_native_perf_stats);
 
 namespace ssx::native {
 
@@ -189,13 +191,16 @@ class NativeRenderer {
                             uint32_t& offset_out);
 
   // Draw path.
-  void ExecuteDrawLocked(const DrawRequest& req);
+  // enter_ns: PerfNowNs() before gpu_mutex_ was taken (0 when perf stats are off).
+  void ExecuteDrawLocked(const DrawRequest& req, uint64_t enter_ns);
   DrawResult TryDrawLocked(const DrawRequest& req, uint32_t dev);
   bool GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, bool need_color, bool need_depth,
                                    RenderTarget*& color_out, RenderTarget*& depth_out);
   bool PresentLocked(rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& context,
                      uint32_t width, uint32_t height, const TextureHandle* frontbuffer);
   bool ShouldLogDrawsLocked() const;
+  // Logs and resets the --ssx_native_perf_stats window once a second (called from Swap).
+  void PerfReportLocked();
 
   mutable std::mutex gpu_mutex_;
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
@@ -223,6 +228,31 @@ class NativeRenderer {
   bool active_color_written_ = false;
   bool active_depth_written_ = false;
   VkRect2D render_area_{};
+
+  // Graphics state recorded since the last vkCmdBeginRendering of a draw pass, so
+  // consecutive draws in one pass skip redundant binds / dynamic state. Invalidated at
+  // every pass begin (EDRAM transfers, clears and resolves record their own state only
+  // outside our passes) and at command buffer begin.
+  struct RecordedDrawState {
+    bool valid = false;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    std::array<uint32_t, rex::graphics::SpirvShaderTranslator::kConstantBufferCount>
+        dynamic_offsets{};
+    std::array<VkDescriptorSet, 2> texture_sets{};
+    VkViewport viewport{};
+    VkRect2D scissor{};
+    float depth_bias[2] = {};
+    float blend_constants[4] = {};
+    uint32_t stencil[6] = {};  // ref, compare mask, write mask (front, back)
+  };
+  RecordedDrawState recorded_;
+  // The ring is bound as the index buffer once per command buffer (draws use firstIndex).
+  bool ring_index_buffer_bound_ = false;
+  // Texture descriptor sets written in the open submission, by content hash (set layout +
+  // image views + samplers). Views and samplers live until shutdown, and the transient
+  // pool is reset only when the next submission begins.
+  std::unordered_map<uint64_t, VkDescriptorSet> texture_set_cache_;
 
   // Null images bound for missing textures.
   NullImage null_2d_array_;
@@ -280,6 +310,15 @@ class NativeRenderer {
     uint64_t reset_index_seen_draws = 0;
   };
   DrawStats stats_;
+
+  // --ssx_native_perf_stats (cached at Initialize).
+  bool perf_on_ = false;
+  PerfCounters perf_;
+  uint64_t perf_window_start_ns_ = 0;
+  uint64_t perf_last_submissions_ = 0;
+  uint64_t perf_last_ring_bytes_ = 0;
+  uint64_t perf_last_dedup_hits_ = 0;
+  uint64_t perf_last_write_gen_ = 0;
   uint64_t frame_draws_ = 0;
   uint64_t frame_index_ = 0;
   // Draw-log window start (--ssx_native_draw_log_start_seconds); UINT64_MAX until reached.
