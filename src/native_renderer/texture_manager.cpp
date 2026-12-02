@@ -34,6 +34,11 @@ REXCVAR_DEFINE_BOOL(
     "false falls back to rehashing guest memory of every cached texture once per frame (slow).");
 REXCVAR_DEFINE_BOOL(ssx_native_texture_stats, false, "SSX",
                     "Log native texture validation stats (hashing, write-watch) once per second.");
+REXCVAR_DEFINE_BOOL(
+    ssx_native_texture_fetch_diag, false, "SSX",
+    "Log one-shot diagnostics for native texture fetch constants that cannot be decoded (raw "
+    "6 dwords, decoded fields, rejection reason, shader stage/slot and VS/PS hashes; up to 64 "
+    "distinct constants) plus per-reason counts at shutdown.");
 
 namespace ssx::native {
 
@@ -1465,12 +1470,22 @@ xenos::xe_gpu_texture_fetch_t TextureManager::ReadFetchConstantFromD3DTexture(
 
 bool TextureManager::BuildTextureKey(const xenos::xe_gpu_texture_fetch_t& fetch,
                                      TextureKey& key_out,
-                                     uint8_t& swizzled_signs_out) const {
+                                     uint8_t& swizzled_signs_out,
+                                     FetchRejectReason* reject_reason_out) const {
   key_out.MakeInvalid();
   swizzled_signs_out = uint8_t(xenos::TextureSign::kUnsigned) * uint8_t(0b01010101u);
+  if (reject_reason_out) {
+    *reject_reason_out = FetchRejectReason::kNotTexture;
+  }
+  auto reject = [reject_reason_out](FetchRejectReason reason) {
+    if (reject_reason_out) {
+      *reject_reason_out = reason;
+    }
+    return false;
+  };
 
   if (fetch.type != xenos::FetchConstantType::kTexture) {
-    return false;
+    return reject(FetchRejectReason::kNotTexture);
   }
 
   // Validate fetch fields before calling GetSubresourcesFromFetchConstant /
@@ -1480,19 +1495,19 @@ bool TextureManager::BuildTextureKey(const xenos::xe_gpu_texture_fetch_t& fetch,
     case xenos::DataDimension::k1D:
       if (fetch.stacked || fetch.tiled || fetch.packed_mips ||
           fetch.size_1d.width >= xenos::kTexture2DCubeMaxWidthHeight) {
-        return false;
+        return reject(FetchRejectReason::kInvalid1D);
       }
       break;
     case xenos::DataDimension::k2DOrStacked:
       break;
     case xenos::DataDimension::k3D:
       if (fetch.stacked) {
-        return false;
+        return reject(FetchRejectReason::kInvalid3D);
       }
       break;
     case xenos::DataDimension::kCube:
       if (fetch.stacked || fetch.size_2d.stack_depth != 5u) {
-        return false;
+        return reject(FetchRejectReason::kInvalidCube);
       }
       break;
   }
@@ -1500,7 +1515,7 @@ bool TextureManager::BuildTextureKey(const xenos::xe_gpu_texture_fetch_t& fetch,
   const xenos::TextureFormat base_format = GetBaseFormat(fetch.format);
   const FormatInfo* format_info = FormatInfo::Get(base_format);
   if (!format_info || format_info->bytes_per_block() == 0u) {
-    return false;
+    return reject(FetchRejectReason::kUnknownFormat);
   }
 
   uint32_t width_minus_1 = 0;
@@ -1513,10 +1528,10 @@ bool TextureManager::BuildTextureKey(const xenos::xe_gpu_texture_fetch_t& fetch,
                                                  &depth_or_array_size_minus_1, &base_page,
                                                  &mip_page, nullptr, &mip_max_level);
   if (base_page == 0u && mip_page == 0u) {
-    return false;
+    return reject(FetchRejectReason::kNoPages);
   }
   if (base_page != 0u && fetch.pitch == 0u) {
-    return false;
+    return reject(FetchRejectReason::kZeroPitch);
   }
 
   const uint32_t width = width_minus_1 + 1u;
@@ -1528,19 +1543,19 @@ bool TextureManager::BuildTextureKey(const xenos::xe_gpu_texture_fetch_t& fetch,
     case xenos::DataDimension::k2DOrStacked:
       if (width > props.maxImageDimension2D || height > props.maxImageDimension2D ||
           depth_or_array > props.maxImageArrayLayers) {
-        return false;
+        return reject(FetchRejectReason::kExtentTooLarge);
       }
       break;
     case xenos::DataDimension::k3D:
       if (width > props.maxImageDimension3D || height > props.maxImageDimension3D ||
           depth_or_array > props.maxImageDimension3D) {
-        return false;
+        return reject(FetchRejectReason::kExtentTooLarge);
       }
       break;
     case xenos::DataDimension::kCube:
       if (width > props.maxImageDimensionCube || height > props.maxImageDimensionCube ||
           depth_or_array != 6u) {
-        return false;
+        return reject(FetchRejectReason::kExtentTooLarge);
       }
       break;
   }
@@ -1563,6 +1578,104 @@ bool TextureManager::BuildTextureKey(const xenos::xe_gpu_texture_fetch_t& fetch,
 
   swizzled_signs_out = texture_util::SwizzleSigns(fetch);
   return true;
+}
+
+const char* TextureManager::FetchRejectReasonName(FetchRejectReason reason) noexcept {
+  switch (reason) {
+    case FetchRejectReason::kNotTexture:
+      return "not_texture";
+    case FetchRejectReason::kInvalid1D:
+      return "invalid_1d";
+    case FetchRejectReason::kInvalid3D:
+      return "invalid_3d";
+    case FetchRejectReason::kInvalidCube:
+      return "invalid_cube";
+    case FetchRejectReason::kUnknownFormat:
+      return "unknown_format";
+    case FetchRejectReason::kNoPages:
+      return "no_pages";
+    case FetchRejectReason::kZeroPitch:
+      return "zero_pitch";
+    case FetchRejectReason::kExtentTooLarge:
+      return "extent_too_large";
+    default:
+      return "unknown";
+  }
+}
+
+void TextureManager::RecordFetchRejectLocked(const xenos::xe_gpu_texture_fetch_t& fetch,
+                                             FetchRejectReason reason,
+                                             const FetchDiagContext* diag) {
+  const size_t reason_index = size_t(reason);
+  if (reason_index < fetch_reject_reasons_.size()) {
+    ++fetch_reject_reasons_[reason_index];
+  }
+  if (!REXCVAR_GET(ssx_native_texture_fetch_diag)) {
+    return;
+  }
+  std::array<uint32_t, 6> dwords;
+  std::memcpy(dwords.data(), &fetch, sizeof(dwords));
+  for (FetchDiagSample& sample : fetch_diag_samples_) {
+    if (sample.dwords == dwords) {
+      ++sample.count;
+      return;
+    }
+  }
+  if (fetch_diag_samples_.size() >= kMaxFetchDiagSamples) {
+    ++fetch_diag_dropped_;
+    return;
+  }
+  FetchDiagSample sample;
+  sample.dwords = dwords;
+  sample.count = 1;
+  sample.reason = reason;
+  sample.stage = diag ? diag->stage : 0xFFu;
+  sample.slot = diag ? diag->slot : 0xFFu;
+  sample.vs_hash = diag ? diag->vs_hash : 0;
+  sample.ps_hash = diag ? diag->ps_hash : 0;
+  sample.type = uint8_t(fetch.type);
+  sample.dimension = uint8_t(fetch.dimension);
+  sample.format = uint8_t(fetch.format);
+  sample.endianness = uint8_t(fetch.endianness);
+  sample.tiled = uint8_t(fetch.tiled);
+  sample.packed_mips = uint8_t(fetch.packed_mips);
+  sample.stacked = uint8_t(fetch.stacked);
+  switch (fetch.dimension) {
+    case xenos::DataDimension::k1D:
+      sample.width = fetch.size_1d.width + 1u;
+      sample.height = 1u;
+      sample.depth = 1u;
+      break;
+    case xenos::DataDimension::k3D:
+      sample.width = fetch.size_3d.width + 1u;
+      sample.height = fetch.size_3d.height + 1u;
+      sample.depth = fetch.size_3d.depth + 1u;
+      break;
+    default:
+      sample.width = fetch.size_2d.width + 1u;
+      sample.height = fetch.size_2d.height + 1u;
+      sample.depth = fetch.size_2d.stack_depth + 1u;
+      break;
+  }
+  sample.pitch = fetch.pitch;
+  sample.base_page = fetch.base_address & 0x1FFFFu;
+  sample.mip_page = fetch.mip_address & 0x1FFFFu;
+  sample.mip_min_level = fetch.mip_min_level;
+  sample.mip_max_level = fetch.mip_max_level;
+  const FormatInfo* fmt_info = FormatInfo::Get(fetch.format);
+  REXLOG_INFO(
+      "TexFetchDiag: reason={} type={} dim={} fmt={}({}) {}x{}x{} base_page={:#07X} "
+      "mip_page={:#07X} pitch={} mip_levels={}..{} tiled={} packed_mips={} stacked={} "
+      "endian={} stage={} slot={} vs={:016X} ps={:016X} dwords={:08X} {:08X} {:08X} "
+      "{:08X} {:08X} {:08X}",
+      FetchRejectReasonName(reason), uint32_t(fetch.type), uint32_t(fetch.dimension),
+      uint32_t(fetch.format), fmt_info ? fmt_info->name : "unknown", sample.width, sample.height,
+      sample.depth, sample.base_page, sample.mip_page, sample.pitch, sample.mip_min_level,
+      sample.mip_max_level, uint32_t(fetch.tiled), uint32_t(fetch.packed_mips),
+      uint32_t(fetch.stacked), uint32_t(fetch.endianness), uint32_t(sample.stage),
+      uint32_t(sample.slot), sample.vs_hash, sample.ps_hash, fetch.dword_0, fetch.dword_1,
+      fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
+  fetch_diag_samples_.push_back(sample);
 }
 
 const rex::graphics::vulkan::TextureHostFormatPair& TextureManager::GetHostFormatPair(
@@ -2565,11 +2678,27 @@ bool TextureManager::UploadTextureData(TextureEntry& entry, VkCommandBuffer exte
 
 TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch,
                                                    VkCommandBuffer external_cmd,
-                                                   uint64_t external_submission) {
+                                                   uint64_t external_submission,
+                                                   const FetchDiagContext* diag) {
   TextureHandle out{};
   if (!initialized_ || !vulkan_device_ || !submission_tracker_) {
     std::lock_guard stats_lock(stats_mutex_);
     ++total_resolve_calls_;
+    return out;
+  }
+
+  // A fetch slot that is not a texture fetch constant is not a texture we failed
+  // to support: D3D9 leaves released / unbound texture stages (and slots reused
+  // for vertex fetch constants) with type kInvalidTexture/kInvalidVertex/kVertex
+  // while the shader may still reference the slot from a branch that is not
+  // taken. The SDK xenos texture cache binds the null texture for these too
+  // (BindingInfoFromFetchConstant returns an invalid key), so bind null silently
+  // and keep them out of invalid_fetch.
+  if (fetch.type != xenos::FetchConstantType::kTexture) {
+    std::lock_guard stats_lock(stats_mutex_);
+    ++total_resolve_calls_;
+    ++total_unbound_fetch_;
+    RecordFetchRejectLocked(fetch, FetchRejectReason::kNotTexture, diag);
     return out;
   }
 
@@ -2607,9 +2736,11 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
 
   TextureKey key;
   uint8_t swizzled_signs = 0;
-  if (!BuildTextureKey(fetch, key, swizzled_signs)) {
+  FetchRejectReason reject_reason = FetchRejectReason::kNotTexture;
+  if (!BuildTextureKey(fetch, key, swizzled_signs, &reject_reason)) {
     std::lock_guard stats_lock(stats_mutex_);
     ++total_invalid_fetch_;
+    RecordFetchRejectLocked(fetch, reject_reason, diag);
     return out;
   }
 
@@ -3712,9 +3843,43 @@ void TextureManager::LogSummary() const {
   }
   REXLOG_INFO(
       "TextureManager summary: resolve_calls={}, cache_hits={} (fast_path={}), "
-      "hash_reuploads={}, identical_skips={}, invalid_fetch={}, upload_failures={}",
+      "hash_reuploads={}, identical_skips={}, invalid_fetch={}, unbound_fetch={}, "
+      "upload_failures={}",
       total_resolve_calls_, total_cache_hits_, total_fast_hits_, total_reuploads_hash_changed_,
-      total_identical_skips_, total_invalid_fetch_, total_upload_failures_);
+      total_identical_skips_, total_invalid_fetch_, total_unbound_fetch_,
+      total_upload_failures_);
+  if (REXCVAR_GET(ssx_native_texture_fetch_diag)) {
+    REXLOG_INFO(
+        "TexFetchDiag: reasons not_texture={} invalid_1d={} invalid_3d={} invalid_cube={} "
+        "unknown_format={} no_pages={} zero_pitch={} extent_too_large={} distinct_samples={} "
+        "dropped_samples={}",
+        fetch_reject_reasons_[size_t(FetchRejectReason::kNotTexture)],
+        fetch_reject_reasons_[size_t(FetchRejectReason::kInvalid1D)],
+        fetch_reject_reasons_[size_t(FetchRejectReason::kInvalid3D)],
+        fetch_reject_reasons_[size_t(FetchRejectReason::kInvalidCube)],
+        fetch_reject_reasons_[size_t(FetchRejectReason::kUnknownFormat)],
+        fetch_reject_reasons_[size_t(FetchRejectReason::kNoPages)],
+        fetch_reject_reasons_[size_t(FetchRejectReason::kZeroPitch)],
+        fetch_reject_reasons_[size_t(FetchRejectReason::kExtentTooLarge)],
+        fetch_diag_samples_.size(), fetch_diag_dropped_);
+    for (const FetchDiagSample& sample : fetch_diag_samples_) {
+      const FormatInfo* fmt_info = FormatInfo::Get(sample.format);
+      REXLOG_INFO(
+          "TexFetchDiag: [{}x] reason={} type={} dim={} fmt={}({}) {}x{}x{} base_page={:#07X} "
+          "mip_page={:#07X} pitch={} mip_levels={}..{} tiled={} packed_mips={} stacked={} "
+          "endian={} stage={} slot={} vs={:016X} ps={:016X} dwords={:08X} {:08X} {:08X} "
+          "{:08X} {:08X} {:08X}",
+          sample.count, FetchRejectReasonName(sample.reason), uint32_t(sample.type),
+          uint32_t(sample.dimension), uint32_t(sample.format),
+          fmt_info ? fmt_info->name : "unknown", sample.width, sample.height, sample.depth,
+          sample.base_page, sample.mip_page, sample.pitch, sample.mip_min_level,
+          sample.mip_max_level, uint32_t(sample.tiled), uint32_t(sample.packed_mips),
+          uint32_t(sample.stacked), uint32_t(sample.endianness), uint32_t(sample.stage),
+          uint32_t(sample.slot), sample.vs_hash, sample.ps_hash, sample.dwords[0],
+          sample.dwords[1], sample.dwords[2], sample.dwords[3], sample.dwords[4],
+          sample.dwords[5]);
+    }
+  }
   for (uint32_t i = 0; i < 64u; ++i) {
     if (distinct_by_format_[i] == 0 && uploads_by_format_[i] == 0) {
       continue;

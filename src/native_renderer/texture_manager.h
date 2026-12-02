@@ -33,6 +33,7 @@
 REXCVAR_DECLARE(std::string, ssx_native_texture_dump);
 REXCVAR_DECLARE(bool, ssx_native_texture_watch);
 REXCVAR_DECLARE(bool, ssx_native_texture_stats);
+REXCVAR_DECLARE(bool, ssx_native_texture_fetch_diag);
 
 namespace ssx::native {
 
@@ -110,6 +111,31 @@ class TextureManager {
   TextureManager(const TextureManager&) = delete;
   TextureManager& operator=(const TextureManager&) = delete;
 
+  // Why a fetch constant could not be turned into a TextureKey. kNotTexture is
+  // expected traffic (the shader references a fetch slot that is not bound /
+  // holds a vertex fetch constant); all others indicate a texture we failed to
+  // decode.
+  enum class FetchRejectReason : uint8_t {
+    kNotTexture = 0,
+    kInvalid1D,
+    kInvalid3D,
+    kInvalidCube,
+    kUnknownFormat,
+    kNoPages,
+    kZeroPitch,
+    kExtentTooLarge,
+    kCount,
+  };
+  static const char* FetchRejectReasonName(FetchRejectReason reason) noexcept;
+
+  // Draw context attached to a fetch rejection for one-shot diagnostics.
+  struct FetchDiagContext {
+    uint8_t stage = 0;  // 0 = vertex shader, 1 = pixel shader
+    uint8_t slot = 0;   // fetch constant / sampler slot
+    uint64_t vs_hash = 0;
+    uint64_t ps_hash = 0;
+  };
+
   bool Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device,
                   rex::ui::vulkan::VulkanSubmissionTracker* submission_tracker);
   // Registers the physical-memory write-watch callback used to detect CPU writes into cached
@@ -138,7 +164,8 @@ class TextureManager {
   // upload command buffer is recorded and submitted on queue 0.
   TextureHandle ResolveFetchConstant(
       const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
-      VkCommandBuffer external_cmd = VK_NULL_HANDLE, uint64_t external_submission = 0);
+      VkCommandBuffer external_cmd = VK_NULL_HANDLE, uint64_t external_submission = 0,
+      const FetchDiagContext* diag = nullptr);
 
   // Test mode (--ssx_native_texture_dump): inspects all 26 texture slots on the
   // guest D3DDevice at a draw call, uploads valid textures, and reads back + dumps
@@ -312,7 +339,13 @@ class TextureManager {
   void DestroyEntryResources(TextureEntry& entry);
 
   bool BuildTextureKey(const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
-                       TextureKey& key_out, uint8_t& swizzled_signs_out) const;
+                       TextureKey& key_out, uint8_t& swizzled_signs_out,
+                       FetchRejectReason* reject_reason_out = nullptr) const;
+  // Called with stats_mutex_ held. Counts the rejection and, with
+  // --ssx_native_texture_fetch_diag, logs the first occurrence of each distinct
+  // raw fetch constant (capped at kMaxFetchDiagSamples).
+  void RecordFetchRejectLocked(const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
+                               FetchRejectReason reason, const FetchDiagContext* diag);
   const rex::graphics::vulkan::TextureHostFormatPair& GetHostFormatPair(
       const TextureKey& key) const;
   bool IsSignedVersionSeparateForFormat(const TextureKey& key) const;
@@ -451,7 +484,43 @@ class TextureManager {
   uint64_t total_reuploads_hash_changed_ = 0;
   uint64_t total_identical_skips_ = 0;
   uint64_t total_upload_failures_ = 0;
+  // kTexture fetch constants whose fields are invalid (genuine decode failures,
+  // not merely unbound slots).
   uint64_t total_invalid_fetch_ = 0;
+  // Fetch constants whose type is not kTexture (unbound D3D texture stage,
+  // invalid texture fetch constant, or a slot reused for vertex fetch data).
+  // These are bound to the null texture like the SDK xenos texture cache does
+  // and are not errors.
+  uint64_t total_unbound_fetch_ = 0;
+  std::array<uint64_t, size_t(FetchRejectReason::kCount)> fetch_reject_reasons_{};
+  struct FetchDiagSample {
+    std::array<uint32_t, 6> dwords{};
+    uint64_t count = 0;
+    FetchRejectReason reason = FetchRejectReason::kNotTexture;
+    uint8_t stage = 0;
+    uint8_t slot = 0;
+    uint64_t vs_hash = 0;
+    uint64_t ps_hash = 0;
+    // Decoded fetch fields (union members are read only after dimension checks).
+    uint8_t type = 0;
+    uint8_t dimension = 0;
+    uint8_t format = 0;
+    uint8_t endianness = 0;
+    uint8_t tiled = 0;
+    uint8_t packed_mips = 0;
+    uint8_t stacked = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t depth = 0;
+    uint32_t pitch = 0;
+    uint32_t base_page = 0;
+    uint32_t mip_page = 0;
+    uint32_t mip_min_level = 0;
+    uint32_t mip_max_level = 0;
+  };
+  static constexpr size_t kMaxFetchDiagSamples = 64;
+  std::vector<FetchDiagSample> fetch_diag_samples_;
+  uint64_t fetch_diag_dropped_ = 0;
   uint64_t dump_skipped_all_zero_ = 0;
   uint64_t dump_readback_failures_ = 0;
 };

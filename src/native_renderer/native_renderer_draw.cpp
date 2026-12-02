@@ -500,7 +500,13 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       used_texture_mask |= uint32_t(1) << tb.fetch_constant;
       sys_in.texture_swizzled_signs[tb.fetch_constant] = texture_util::SwizzleSigns(fetch);
       VkImageView view = VK_NULL_HANDLE;
-      TextureHandle h = texture_manager_->ResolveFetchConstant(fetch, cmd, open_submission_);
+      TextureManager::FetchDiagContext fetch_diag{};
+      fetch_diag.stage = uint8_t(s);
+      fetch_diag.slot = uint8_t(tb.fetch_constant);
+      fetch_diag.vs_hash = vs.ucode_hash;
+      fetch_diag.ps_hash = ps.ucode_hash;
+      TextureHandle h =
+          texture_manager_->ResolveFetchConstant(fetch, cmd, open_submission_, &fetch_diag);
       ++perf_.texture_bindings;
       if (log_draw) {
         REXLOG_INFO(

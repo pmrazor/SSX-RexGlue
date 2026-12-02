@@ -167,6 +167,11 @@ CPU writes into cached textures via physical-memory write watches; `false` rehas
 every cached texture's guest memory each frame, which is slow),
 `--ssx_native_texture_stats` (with `--ssx_renderer=native`, logs texture validation
 counters once per second),
+`--ssx_native_texture_fetch_diag` (with `--ssx_renderer=native`, on a texture fetch
+constant that cannot be decoded, logs one-shot diagnostics: the raw 6 dwords, decoded
+type/dimension/format/size/base page/pitch/mips, the rejection reason, and the shader
+stage, fetch/sampler slot and VS/PS hashes of the draw; up to 64 distinct constants,
+plus per-reason counts at shutdown),
 `--ssx_native_perf_stats` (with `--ssx_renderer=native`, logs once per second the frame
 rate, draws per frame, guest-thread µs per draw inside the native draw hooks, µs per frame
 spent in those hooks, and a per-stage breakdown — state decode, shader resolve, textures,
