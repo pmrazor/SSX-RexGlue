@@ -64,6 +64,11 @@
   -ScreenshotEvery shots still happen and -Seconds remains an overall cap).
   Every executed step is appended to <OutDir>\script_log.txt.
 
+.PARAMETER Headless
+  Force in-process automation (synthetic gamepad driver + Presenter::CaptureGuestOutput)
+  instead of Win32 SendInput/CopyFromScreen. Enabled automatically when running on a
+  non-input / isolated desktop.
+
 .EXAMPLE
   # xenos reference run, 4 minutes, screenshot every 30 s
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1
@@ -88,7 +93,8 @@ param(
     [int]$Seconds = 240,
     [int]$ScreenshotEvery = 30,
     [int]$MenuSeconds = 0,
-    [string]$Script = ""
+    [string]$Script = "",
+    [switch]$Headless
 )
 
 $ErrorActionPreference = "Stop"
@@ -228,6 +234,31 @@ namespace SsxAuto {
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
         [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint dwThreadId);
+        [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+        [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesktop);
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, byte[] pvInfo, int nLength, out int lpnLengthNeeded);
+
+        public static string DesktopName(IntPtr hDesk) {
+            if (hDesk == IntPtr.Zero) return "";
+            byte[] buf = new byte[256];
+            int needed = 0;
+            if (!GetUserObjectInformation(hDesk, 2, buf, buf.Length, out needed) || needed <= 0) return "";
+            return System.Text.Encoding.ASCII.GetString(buf, 0, Math.Min(buf.Length, needed - 1)).TrimEnd('\0');
+        }
+
+        public static bool IsInteractiveInputDesktop() {
+            IntPtr hThread = GetThreadDesktop(GetCurrentThreadId());
+            IntPtr hInput = OpenInputDesktop(0, false, 0x0001);
+            try {
+                if (hThread == IntPtr.Zero || hInput == IntPtr.Zero) return false;
+                string a = DesktopName(hThread);
+                string b = DesktopName(hInput);
+                return !string.IsNullOrEmpty(a) && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+            } finally {
+                if (hInput != IntPtr.Zero) CloseDesktop(hInput);
+            }
+        }
 
         // Finds the visible top-level SDL window (class "SDL_app") owned by pid.
         public static IntPtr FindSdlWindow(uint pid) {
@@ -324,7 +355,9 @@ function Save-ClientShot {
     return $true
 }
 
+$OutDir = [IO.Path]::GetFullPath($OutDir).TrimEnd('\')
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$useInProcess = $Headless.IsPresent -or (-not [SsxAuto.Native]::IsInteractiveInputDesktop())
 
 # Keybind targets for the default auto-press mode: START -> Return, A -> Space.
 $Presses = @(
@@ -522,6 +555,17 @@ if ($Script) {
 # base flag that also appears in -ExtraArgs is dropped instead of repeated.
 $baseArgs = @('--gpu_plugin=xenos', '--video_mode_refresh_rate=240', '--ssx_render_fps=0',
               '--fullscreen=false', '--window_width=1280', '--window_height=720', '--mnk_mode=true')
+if ($useInProcess) {
+    $baseArgs += @(
+        ('--ssx_auto_out_dir="' + $OutDir + '"'),
+        ('--ssx_auto_seconds=' + $Seconds),
+        ('--ssx_auto_shot_every=' + $ScreenshotEvery),
+        ('--ssx_auto_menu_seconds=' + $MenuSeconds)
+    )
+    if ($Script) {
+        $baseArgs += ('--ssx_auto_script="' + $ScriptFile + '"')
+    }
+}
 $argList = '--game_data_root="' + $GameRoot + '"'
 foreach ($a in $baseArgs) {
     $name = $a.Split('=')[0]
@@ -531,142 +575,168 @@ if ($ExtraArgs) { $argList = $argList + " " + $ExtraArgs }
 
 $start = Get-Date
 Write-Host "Launching: $ExePath"
+if ($useInProcess) { Write-Host "Automation: in-process AutoRunner (headless / non-input desktop)" }
 Write-Host "Args: $argList"
 $proc = Start-Process -FilePath $ExePath -ArgumentList $argList -WorkingDirectory $ExeDir -PassThru
 
-# Wait for the SDL_app window (60 s timeout).
-$hwnd = [IntPtr]::Zero
-$deadline = (Get-Date).AddSeconds(60)
-while ((Get-Date) -lt $deadline -and -not $proc.HasExited) {
-    $w = [SsxAuto.Native]::FindSdlWindow([uint32]$proc.Id)
-    if ($w -ne [IntPtr]::Zero) { $hwnd = $w; break }
-    Start-Sleep -Milliseconds 250
-}
-if ($hwnd -eq [IntPtr]::Zero -and -not $proc.HasExited) {
-    $proc.Refresh()
-    $hwnd = $proc.MainWindowHandle
-}
-if ($hwnd -eq [IntPtr]::Zero) {
-    if ($proc.HasExited) {
-        Write-Host "Process exited before a window appeared. Exit code: $($proc.ExitCode)"
-    } else {
-        Write-Host "No SDL_app window after 60 s; killing process."
-        Stop-Process -Id $proc.Id -Force
-    }
-    exit 1
-}
-Write-Host ("Window ready: handle=0x{0} (after {1:N1} s)" -f $hwnd.ToInt64().ToString('X'), ((Get-Date) - $start).TotalSeconds)
-
-# ---- 2. Drive the game ----
 $LoopStart = Get-Date
 $PressCount = 0
-$NextShot = 0.0
 $ShotCount = 0
-$FocusWarned = $false
 $CheckpointCount = 0
 $ScriptStepCount = 0
-$ScriptLogPath = ""
+$ScriptLogPath = if ($Script) { Join-Path $OutDir "script_log.txt" } else { "" }
+$closedByMessage = $false
 
-$endedByScript = $false
-if ($Script) {
-    $ScriptLogPath = Join-Path $OutDir "script_log.txt"
-    Set-Content -LiteralPath $ScriptLogPath -Encoding UTF8 -Value @(
-        "# run_ssx_auto.ps1 script log",
-        "# script: $ScriptFile",
-        "# started: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
-        ""
-    )
-    Write-ScriptLog ("start script ({0} steps), out={1}" -f $ScriptSteps.Count, $OutDir)
-
-    $stopScript = $false
-    for ($idx = 0; $idx -lt $ScriptSteps.Count; $idx++) {
-        if ($proc.HasExited) { Write-ScriptLog "process exited; aborting script"; break }
-        $elapsed = ((Get-Date) - $LoopStart).TotalSeconds
-        if ($elapsed -ge $Seconds) {
-            Write-ScriptLog ("session cap {0} s reached; aborting script" -f $Seconds)
-            break
+if ($useInProcess) {
+    $timeoutMs = [int](($Seconds + 60) * 1000)
+    if ($proc.WaitForExit($timeoutMs)) {
+        $closedByMessage = $true
+    } else {
+        Write-Host "In-process session still running after $($Seconds + 60) s; sending WM_CLOSE..."
+        $hwnd = [SsxAuto.Native]::FindSdlWindow([uint32]$proc.Id)
+        if ($hwnd -ne [IntPtr]::Zero) {
+            [void][SsxAuto.Native]::PostMessage($hwnd, [SsxAuto.Native]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+            if ($proc.WaitForExit(20000)) { $closedByMessage = $true }
         }
-        $step = $ScriptSteps[$idx]
-        $ScriptStepCount = $idx + 1
-        Write-ScriptLog ("step {0}/{1} +{2:N3}s  {3}" -f ($idx + 1), $ScriptSteps.Count, $elapsed, $step.Text)
-        switch ($step.Cmd) {
-            'wait' {
-                if (-not (Wait-Slice $step.Seconds)) {
-                    Write-ScriptLog "  wait cut short"
-                    $stopScript = $true
-                }
+        if (-not $proc.HasExited) {
+            Write-Host "Still running after 20 s; killing."
+            Stop-Process -Id $proc.Id -Force
+            [void]$proc.WaitForExit(5000)
+        }
+    }
+    $ShotCount = @(Get-ChildItem -LiteralPath $OutDir -Filter 'shot_*s.png' -ErrorAction SilentlyContinue).Count
+    $CheckpointCount = @(Get-ChildItem -LiteralPath $OutDir -Filter 'cp_*.png' -ErrorAction SilentlyContinue).Count
+    if ($Script -and (Test-Path -LiteralPath $ScriptLogPath)) {
+        $ScriptStepCount = @(Select-String -LiteralPath $ScriptLogPath -Pattern '^\[\d{4}-\d{2}-\d{2} .*\] step \d+/' -ErrorAction SilentlyContinue).Count
+    }
+} else {
+    # Wait for the SDL_app window (60 s timeout).
+    $hwnd = [IntPtr]::Zero
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline -and -not $proc.HasExited) {
+        $w = [SsxAuto.Native]::FindSdlWindow([uint32]$proc.Id)
+        if ($w -ne [IntPtr]::Zero) { $hwnd = $w; break }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($hwnd -eq [IntPtr]::Zero -and -not $proc.HasExited) {
+        $proc.Refresh()
+        $hwnd = $proc.MainWindowHandle
+    }
+    if ($hwnd -eq [IntPtr]::Zero) {
+        if ($proc.HasExited) {
+            Write-Host "Process exited before a window appeared. Exit code: $($proc.ExitCode)"
+        } else {
+            Write-Host "No SDL_app window after 60 s; killing process."
+            Stop-Process -Id $proc.Id -Force
+        }
+        exit 1
+    }
+    Write-Host ("Window ready: handle=0x{0} (after {1:N1} s)" -f $hwnd.ToInt64().ToString('X'), ((Get-Date) - $start).TotalSeconds)
+
+    # ---- 2. Drive the game ----
+    $LoopStart = Get-Date
+    $NextShot = 0.0
+    $FocusWarned = $false
+
+    $endedByScript = $false
+    if ($Script) {
+        Set-Content -LiteralPath $ScriptLogPath -Encoding UTF8 -Value @(
+            "# run_ssx_auto.ps1 script log",
+            "# script: $ScriptFile",
+            "# started: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
+            ""
+        )
+        Write-ScriptLog ("start script ({0} steps), out={1}" -f $ScriptSteps.Count, $OutDir)
+
+        $stopScript = $false
+        for ($idx = 0; $idx -lt $ScriptSteps.Count; $idx++) {
+            if ($proc.HasExited) { Write-ScriptLog "process exited; aborting script"; break }
+            $elapsed = ((Get-Date) - $LoopStart).TotalSeconds
+            if ($elapsed -ge $Seconds) {
+                Write-ScriptLog ("session cap {0} s reached; aborting script" -f $Seconds)
+                break
             }
-            'press' {
-                if (-not (Invoke-PressStep $step)) {
-                    Write-ScriptLog "  press cut short"
-                    $stopScript = $true
-                }
-            }
-            'hold' {
-                [void](Set-GameFocus)
-                if (-not $proc.HasExited) {
-                    if (-not (Invoke-InputChord $KeyMap[$step.Button] $step.Seconds)) {
-                        Write-ScriptLog "  hold cut short"
+            $step = $ScriptSteps[$idx]
+            $ScriptStepCount = $idx + 1
+            Write-ScriptLog ("step {0}/{1} +{2:N3}s  {3}" -f ($idx + 1), $ScriptSteps.Count, $elapsed, $step.Text)
+            switch ($step.Cmd) {
+                'wait' {
+                    if (-not (Wait-Slice $step.Seconds)) {
+                        Write-ScriptLog "  wait cut short"
                         $stopScript = $true
                     }
                 }
-            }
-            'shot' {
-                [void](Set-GameFocus)
-                $path = Join-Path $OutDir ("cp_" + $step.Name + ".png")
-                try {
-                    if (Save-ClientShot -Handle $hwnd -Path $path) {
-                        $CheckpointCount++
-                        Write-ScriptLog ("  saved {0}" -f $path)
-                        Write-Host ("  checkpoint {0}" -f (Split-Path -Leaf $path))
-                    } else {
-                        Write-ScriptLog ("  skipped checkpoint {0} (no drawable client area)" -f $path)
+                'press' {
+                    if (-not (Invoke-PressStep $step)) {
+                        Write-ScriptLog "  press cut short"
+                        $stopScript = $true
                     }
-                } catch {
-                    Write-ScriptLog ("  screenshot failed: {0}" -f $_.Exception.Message)
-                    Write-Host "  screenshot failed: $($_.Exception.Message)"
+                }
+                'hold' {
+                    [void](Set-GameFocus)
+                    if (-not $proc.HasExited) {
+                        if (-not (Invoke-InputChord $KeyMap[$step.Button] $step.Seconds)) {
+                            Write-ScriptLog "  hold cut short"
+                            $stopScript = $true
+                        }
+                    }
+                }
+                'shot' {
+                    [void](Set-GameFocus)
+                    $path = Join-Path $OutDir ("cp_" + $step.Name + ".png")
+                    try {
+                        if (Save-ClientShot -Handle $hwnd -Path $path) {
+                            $CheckpointCount++
+                            Write-ScriptLog ("  saved {0}" -f $path)
+                            Write-Host ("  checkpoint {0}" -f (Split-Path -Leaf $path))
+                        } else {
+                            Write-ScriptLog ("  skipped checkpoint {0} (no drawable client area)" -f $path)
+                        }
+                    } catch {
+                        Write-ScriptLog ("  screenshot failed: {0}" -f $_.Exception.Message)
+                        Write-Host "  screenshot failed: $($_.Exception.Message)"
+                    }
+                }
+                'end' {
+                    Write-ScriptLog "  end requested"
+                    $endedByScript = $true
                 }
             }
-            'end' {
-                Write-ScriptLog "  end requested"
-                $endedByScript = $true
-            }
+            if ($endedByScript -or $stopScript) { break }
         }
-        if ($endedByScript -or $stopScript) { break }
-    }
-    if (-not $endedByScript -and -not $proc.HasExited) {
-        Write-ScriptLog "script finished without 'end'; closing gracefully"
-    }
-    Write-ScriptLog ("done: {0}/{1} steps, {2} checkpoints" -f $ScriptStepCount, $ScriptSteps.Count, $CheckpointCount)
-} else {
-    while (-not $proc.HasExited) {
-        $t = ((Get-Date) - $LoopStart).TotalSeconds
-        if ($t -ge $Seconds) { break }
-
-        Save-PeriodicShot
-
-        [void](Set-GameFocus)
-
-        if ($MenuSeconds -gt 0 -and $t -ge $MenuSeconds) { $p = $Presses[1] } else { $p = $Presses[$PressCount % $Presses.Count] }
-        [SsxAuto.Native]::Key($p.Vk, $p.Scan, 80)
-        $PressCount++
-
-        # ~1.5 s per press cycle (80 ms hold + remainder).
-        Start-Sleep -Milliseconds 1420
-    }
-}
-
-# ---- 3. Graceful close ----
-$closedByMessage = $false
-if (-not $proc.HasExited) {
-    Write-Host "Sending WM_CLOSE to SDL_app window..."
-    [void][SsxAuto.Native]::PostMessage($hwnd, [SsxAuto.Native]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
-    if ($proc.WaitForExit(20000)) {
-        $closedByMessage = $true
+        if (-not $endedByScript -and -not $proc.HasExited) {
+            Write-ScriptLog "script finished without 'end'; closing gracefully"
+        }
+        Write-ScriptLog ("done: {0}/{1} steps, {2} checkpoints" -f $ScriptStepCount, $ScriptSteps.Count, $CheckpointCount)
     } else {
-        Write-Host "Still running after 20 s; killing."
-        Stop-Process -Id $proc.Id -Force
-        [void]$proc.WaitForExit(5000)
+        while (-not $proc.HasExited) {
+            $t = ((Get-Date) - $LoopStart).TotalSeconds
+            if ($t -ge $Seconds) { break }
+
+            Save-PeriodicShot
+
+            [void](Set-GameFocus)
+
+            if ($MenuSeconds -gt 0 -and $t -ge $MenuSeconds) { $p = $Presses[1] } else { $p = $Presses[$PressCount % $Presses.Count] }
+            [SsxAuto.Native]::Key($p.Vk, $p.Scan, 80)
+            $PressCount++
+
+            # ~1.5 s per press cycle (80 ms hold + remainder).
+            Start-Sleep -Milliseconds 1420
+        }
+    }
+
+    # ---- 3. Graceful close ----
+    if (-not $proc.HasExited) {
+        Write-Host "Sending WM_CLOSE to SDL_app window..."
+        [void][SsxAuto.Native]::PostMessage($hwnd, [SsxAuto.Native]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+        if ($proc.WaitForExit(20000)) {
+            $closedByMessage = $true
+        } else {
+            Write-Host "Still running after 20 s; killing."
+            Stop-Process -Id $proc.Id -Force
+            [void]$proc.WaitForExit(5000)
+        }
     }
 }
 

@@ -36,6 +36,11 @@ REXCVAR_DEFINE_STRING(ssx_native_resolve_dump, "", "SSX",
 REXCVAR_DEFINE_BOOL(ssx_native_draws, true, "SSX",
                     "Native renderer: record guest draws (false = M0 behaviour, only the clear "
                     "color is presented).");
+REXCVAR_DEFINE_INT32(ssx_native_anisotropic_override, 3, "SSX",
+                     "Native renderer: forced anisotropic filtering for eligible mipmapped "
+                     "bilinear/trilinear textures, matching the SDK's anisotropic_override for "
+                     "the xenos renderer (-1 = game setting, 0 = off, 1..5 = 1x/2x/4x/8x/16x; "
+                     "default 3 = 4x like xenos).");
 REXCVAR_DEFINE_BOOL(ssx_native_perf_stats, false, "SSX",
                     "Native renderer: log guest-thread cost per second (frames, draws, us per "
                     "draw inside the draw hooks with a per-stage breakdown, clears, resolves, "

@@ -129,6 +129,7 @@ An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it)
 | Option | Effect |
 |---|---|
 | `--ssx_renderer=xenos\|native` | Renderer backend: `xenos` (default GPU emulation plugin) or `native` (experimental Vulkan D3D9 HLE renderer, M1) |
+| `--ssx_native_anisotropic_override=N` | In `--ssx_renderer=native` mode, forced anisotropic filtering for mipmapped bilinear/trilinear textures, matching the SDK's `anisotropic_override` used by the xenos renderer (`-1` = game setting, `0` = off, `1`..`5` = 1x..16x; default `3` = 4x like xenos) |
 | `--ssx_native_draws=false` | In `--ssx_renderer=native` mode, skip recording guest draws and clears (M0 clear-only fallback) |
 | `--ssx_render_fps=N` | Game render loop rate (game default 60, `0` = uncapped) |
 | `--ssx_present_interval=N` | Guest vblanks per flip (game default 2) |
@@ -176,6 +177,11 @@ build is unaffected when it is off),
 `--ssx_native_vs_patch_test` (with `--ssx_renderer=xenos`, verifies byte-for-byte
 parity between the host vertex-fetch/interpolator patcher and guest `d3d9.lib` across
 all draws, reporting match/mismatch counts at shutdown and in `ssx_d3d_trace.txt`),
+`--ssx_auto_script=<file>`, `--ssx_auto_out_dir=<dir>`, `--ssx_auto_seconds=N`,
+`--ssx_auto_menu_seconds=N`, `--ssx_auto_shot_every=N` (in-process automation used by
+`tools/run_ssx_auto.ps1 -Headless` and on non-interactive desktops: a synthetic gamepad runs the
+same script / auto-press modes and screenshots are read back from the presenter's guest output,
+so they are guest-resolution PNGs without the FPS overlay),
 `--d3d12_gpu_profile` (GPU time per category),
 `--d3d12_log_texture_loads`, `--d3d12_diagnose_invalid_command_lists`,
 `--log_wait_stats`, `--log_resolves`, `--dump_shaders=<dir>` (also SPIR-V on
@@ -196,7 +202,8 @@ to the exe.
 | `src/d3d_trace.{h,cpp}` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
 | `src/fps_overlay.h`, `src/frame_stats.h` | ImGui FPS overlay and the guest frame stats it shows (external overlays can't hook the runtime's swap chain) |
 | `src/crash_handler.cpp` | Crash reporting to `ssx_crash.txt` |
-| `tools/` | XEX image dumper, the scripts that build `ssx_datarefs.toml`, `run_ssx_auto.ps1` (automated keyboard/scripted-input run with periodic and checkpoint screenshots, Windows) and `compare_shots.ps1` (SSIM screenshot comparison of xenos vs native runs) |
+| `src/auto_driver.{h,cpp}`, `src/png_writer.h` | In-process automation (`--ssx_auto_*`): synthetic gamepad input driver, script runner and guest-output PNG screenshots |
+| `tools/` | XEX image dumper, the scripts that build `ssx_datarefs.toml`, `run_ssx_auto.ps1` (automated keyboard/scripted-input run with periodic and checkpoint screenshots, Windows; example scripts in `tools/scripts/`, e.g. `race_start.txt` for menu-to-race checkpoints) and `compare_shots.ps1` (SSIM screenshot comparison of xenos vs native runs) |
 | `docs/native-renderer.md` | Design document for the native renderer |
 | `AGENTS.md` | Onboarding guide for coding agents (layout, build, conventions) |
 | `patches/` | rexglue-sdk fixes (see below) |

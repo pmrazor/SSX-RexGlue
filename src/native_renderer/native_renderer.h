@@ -41,6 +41,7 @@ REXCVAR_DECLARE(int32_t, ssx_native_draw_log_stride);
 REXCVAR_DECLARE(std::string, ssx_native_resolve_dump);
 REXCVAR_DECLARE(bool, ssx_native_draws);
 REXCVAR_DECLARE(bool, ssx_native_perf_stats);
+REXCVAR_DECLARE(int32_t, ssx_native_anisotropic_override);
 
 namespace ssx::native {
 

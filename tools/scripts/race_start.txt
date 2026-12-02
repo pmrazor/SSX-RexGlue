@@ -1,0 +1,99 @@
+# race_start.txt - deterministic menu-to-race checkpoints for native vs xenos comparison.
+#
+#   tools\run_ssx_auto.ps1 -Script tools\scripts\race_start.txt -Seconds 240 -ScreenshotEvery 0 -OutDir <dir>
+#   tools\compare_shots.ps1 -Reference <xenos dir> -Test <native dir>
+#
+# Uses the saved profile (World Tour tutorial already completed):
+#   Title -> Autosave -> Online notice -> SSX HOME -> Range (Rockies)
+#   -> Whitehorn Mountain -> JT2: RACE IT! -> Helicopter drop / Gate -> Race.
+# After entering the race load, no START presses are sent (START pauses).
+# Loading times vary by a few seconds, so compare race checkpoints whose HUD race clock /
+# distance match (race_16s/race_20s and the early ride_* shots usually line up).
+
+wait 20
+press START
+wait 3
+press A
+wait 24
+
+# Online-features notice -> SSX HOME (World Tour selected)
+press A
+wait 8
+
+# World Tour -> Range globe (Rockies)
+press A
+wait 6
+
+# Rockies -> intro cutscene, then A skips to peak select (Whitehorn Mountain)
+press A
+wait 8
+press A
+wait 5
+
+# Whitehorn Mountain -> JT2: RACE IT! briefing
+press A
+wait 5
+shot peak_briefing
+
+# JT2: RACE IT! -> Equipment (Start Run) -> Loading -> Helicopter / Gate
+press A
+wait 5
+press A
+wait 18
+shot gate_ready
+
+# Countdown / launch + hands-off first seconds of the race
+wait 8
+shot race_launch
+wait 3
+shot race_03s
+wait 3
+shot race_06s
+wait 3
+shot race_09s
+wait 3
+shot race_12s
+wait 4
+shot race_16s
+wait 4
+shot race_20s
+
+# Dismiss the race banner with A, then ride hands-off (no steering) down the first slope.
+press A
+wait 2
+shot ride_02s
+wait 2
+shot ride_04s
+wait 2
+shot ride_06s
+wait 2
+shot ride_08s
+wait 3
+shot ride_11s
+wait 4
+shot ride_15s
+wait 4
+shot ride_19s
+wait 4
+shot ride_23s
+wait 4
+shot ride_27s
+wait 4
+shot ride_31s
+wait 4
+shot ride_35s
+wait 4
+shot ride_39s
+wait 4
+shot ride_43s
+wait 4
+shot ride_47s
+wait 4
+shot ride_51s
+wait 4
+shot ride_55s
+wait 4
+shot ride_59s
+wait 4
+shot ride_63s
+end

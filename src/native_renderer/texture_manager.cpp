@@ -3563,6 +3563,10 @@ bool DecodeReadbackToFloat4(VkFormat format, size_t pixel_count, const uint8_t* 
         if (src_bytes < pixel_count * 2u) return false;
         px(i, 0) = IeeeHalfToFloat(ReadLe16(&src[i * 2u]));
         break;
+      case VK_FORMAT_R16_UNORM:
+        if (src_bytes < pixel_count * 2u) return false;
+        px(i, 0) = ReadLe16(&src[i * 2u]) / 65535.0f;
+        break;
       case VK_FORMAT_R16G16_SFLOAT:
         if (src_bytes < pixel_count * 4u) return false;
         for (uint32_t c = 0; c < 2; ++c) {

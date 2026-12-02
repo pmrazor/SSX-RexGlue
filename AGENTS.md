@@ -38,8 +38,9 @@
 | `src/d3d_trace.h`, `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
 | `src/fps_overlay.h`, `src/frame_stats.h` | ImGui FPS overlay and the guest frame stats it displays |
 | `src/crash_handler.cpp` | Windows crash reporting to `ssx_crash.txt` |
+| `src/auto_driver.{h,cpp}`, `src/png_writer.h` | In-process automation (`AutoRunner`, `--ssx_auto_*` cvars): synthetic gamepad input driver registered on the runtime's input system, script / auto-press runner, and guest-output PNG screenshots via `Presenter::CaptureGuestOutput` |
 | `docs/native-renderer.md` | Design document for the native Vulkan D3D9 HLE renderer (architecture, hooks, resources, milestones) |
-| `tools/` | `run_ssx_auto.ps1` (automated keyboard/scripted-input run with periodic and checkpoint screenshots), `tools/scripts/` (example input scripts), `compare_shots.ps1` (screenshot SSIM/diff comparison of two runs), `xexdump/` (XEX image dumper), `find_missing_funcs.py`, `build_datarefs.py`, `check_gotos.py`, scanner outputs (`missing*.txt`, `pruned.txt`) |
+| `tools/` | `run_ssx_auto.ps1` (automated keyboard/scripted-input run with periodic and checkpoint screenshots), `tools/scripts/` (input scripts: `menu_tour.txt`, `m2_checkpoints.txt` menu checkpoints, `race_start.txt` menu-to-race checkpoints plus a hands-off ride), `compare_shots.ps1` (screenshot SSIM/diff comparison of two runs), `xexdump/` (XEX image dumper), `find_missing_funcs.py`, `build_datarefs.py`, `check_gotos.py`, scanner outputs (`missing*.txt`, `pruned.txt`) |
 | `patches/rexglue-sdk-ssx-fixes.patch` | SDK fixes, git-format-patch series (14 commits), apply with `git am` |
 | `scripts/` | Launchers: `play_1x_120fps.bat/.sh`, `play_qhd.bat` |
 | `game/` | Extracted game files (copyrighted, gitignored) |
@@ -84,7 +85,10 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--ssx_native_draw_log_start_seconds`, `--ssx_native_draw_log_stride`,
   `--ssx_native_edram_transfers`, `--ssx_native_resolve_dump`,
   `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_texture_watch`,
-  `--ssx_native_texture_stats`, `--ssx_native_vs_patch_test`, `--ssx_native_perf_stats`.
+  `--ssx_native_texture_stats`, `--ssx_native_vs_patch_test`, `--ssx_native_perf_stats`,
+  `--ssx_native_anisotropic_override` (default 3 = 4x, mirrors the SDK's `anisotropic_override`,
+  which only exists in the xenos plugin), `--ssx_auto_script`, `--ssx_auto_out_dir`,
+  `--ssx_auto_seconds`, `--ssx_auto_menu_seconds`, `--ssx_auto_shot_every`.
 - `tools/compare_shots.ps1 -Reference <xenos shots dir> -Test <native shots dir>` pairs
   `cp_<name>.png` checkpoints by exact file name first, then `shot_NNNNs.png` by timestamp
   (±`-MaxSkew` s), prints SSIM / mean abs diff / R-B-swap hint per pair (`Kind` =
@@ -147,6 +151,18 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
 - Example (auto): `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Seconds 60 -ExtraArgs "--ssx_renderer=native"`
 - Example (scripted checkpoints): `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_ssx_auto.ps1 -Script tools\scripts\menu_tour.txt -ScreenshotEvery 0 -ExtraArgs "--ssx_renderer=native"`
 - The game window (class `SDL_app`) must be able to take foreground focus; keep the desktop idle while it runs.
+- `-Headless` (automatic when the script's desktop is not the input desktop) switches to the
+  in-process `AutoRunner`: the script passes `--ssx_auto_*` cvars, a synthetic gamepad replays the
+  same script / auto-press modes, and shots come from the presenter's guest output (guest
+  resolution, no FPS overlay), so do not compare headless shots with SendInput client-area
+  shots (different size).
+- `tools/scripts/race_start.txt` (~200 s, use `-Seconds 240 -ScreenshotEvery 0`) goes title ->
+  World Tour -> Rockies -> Whitehorn -> JT2: RACE IT!, takes `peak_briefing`, `gate_ready`,
+  `race_launch`, `race_03s`..`race_20s` (pre-race camera, static scene), then presses A once and
+  rides hands-off with `ride_02s`..`ride_63s`. Loading time varies by a few seconds between runs,
+  so SSIM of race checkpoints swings even xenos vs xenos; pick pairs whose race clock / distance
+  in the HUD match before judging a renderer difference (the `race_16s`/`race_20s` and early
+  `ride_*` shots usually line up).
 
 ### Native renderer performance
 

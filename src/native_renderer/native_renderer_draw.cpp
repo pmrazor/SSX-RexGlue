@@ -169,6 +169,15 @@ SamplerKey BuildSamplerKey(const xenos::xe_gpu_texture_fetch_t& fetch,
   texture_util::GetSubresourcesFromFetchConstant(fetch, nullptr, nullptr, nullptr, nullptr,
                                                  nullptr, &mip_min_level, &mip_max_level);
   key.mip_min_level = mip_min_level;
+  // Same forced anisotropic filtering as the SDK xenos texture caches (`anisotropic_override`,
+  // which lives in the xenos plugin and is not registered in native mode): eligible mipmapped,
+  // bilinear/trilinear textures get the override instead of the game's own aniso setting.
+  const int32_t aniso_override = REXCVAR_GET(ssx_native_anisotropic_override);
+  if (aniso_override > -1 && aniso_override < 6 && mip_max_level > mip_min_level &&
+      !key.mip_base_map && key.mag_linear && key.min_linear &&
+      (mip == xenos::TextureFilter::kPoint || mip == xenos::TextureFilter::kLinear)) {
+    aniso = xenos::AnisoFilter(aniso_override);
+  }
   if (!props.samplerAnisotropy) {
     aniso = xenos::AnisoFilter::kDisabled;
   }
@@ -1481,12 +1490,14 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
         if (ShouldLogDrawsLocked() ||
             (!ok && warned_keys_.insert(0x400000000ull | flags).second)) {
           REXLOG_INFO(
-              "resolve f{} flags=0x{:X} src={} {}x{} rect=({},{})-({},{}) dest=0x{:08X} {}x{} "
-              "fmt={} level={} slice={} base=0x{:08X} pitch={} mip_addr=0x{:05X} mips={}-{} "
+              "resolve f{} flags=0x{:X} src={} {}x{} rect=({},{})-({},{}) dst_pt=({},{}) "
+              "dest=0x{:08X} {}x{} fmt={} level={} slice={} base=0x{:08X} pitch={} "
+              "mip_addr=0x{:05X} mips={}-{} "
               "{}-> {}",
               frame_index_, flags, is_depth ? "DS" : "RT", src->guest_width, src->guest_height,
-              gx1, gy1, gx2, gy2, dest_texture, fetch.size_2d.width + 1, fetch.size_2d.height + 1,
-              uint32_t(fetch.format), level, slice, fetch.base_address << 12,
+              gx1, gy1, gx2, gy2, dx, dy, dest_texture, fetch.size_2d.width + 1,
+              fetch.size_2d.height + 1, uint32_t(fetch.format), level, slice,
+              fetch.base_address << 12,
               uint32_t(fetch.pitch), uint32_t(fetch.mip_address), uint32_t(fetch.mip_min_level),
               uint32_t(fetch.mip_max_level), copy_src != src ? "(1x EDRAM alias) " : "",
               ok ? "ok" : "FAILED");

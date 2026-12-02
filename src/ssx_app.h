@@ -9,6 +9,7 @@
 #include <rex/cvar.h>
 #include <rex/rex_app.h>
 
+#include "auto_driver.h"
 #include "d3d_trace.h"
 #include "fps_overlay.h"
 #include "native_renderer/d3d_hooks.h"
@@ -39,6 +40,12 @@ class SsxApp : public rex::ReXApp {
   void OnPostSetup() override {
     ssx::native::InitHooksMode();
     ssx::D3dTraceInit();
+    auto_runner_.AttachInput(runtime());
+  }
+
+  void OnPostLaunchModule(rex::system::XThread* thread) override {
+    (void)thread;
+    auto_runner_.Start(runtime(), window());
   }
 
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
@@ -58,6 +65,7 @@ class SsxApp : public rex::ReXApp {
 
  private:
   void FlushDiagnosticsOnce() {
+    auto_runner_.Stop();
     if (diagnostics_flushed_) {
       return;
     }
@@ -71,6 +79,7 @@ class SsxApp : public rex::ReXApp {
     ssx::D3dTraceShutdown();
   }
 
+  ssx::AutoRunner auto_runner_;
   std::unique_ptr<FpsOverlay> fps_overlay_;
   bool diagnostics_flushed_ = false;
 
