@@ -465,7 +465,9 @@ size_t ShaderManager::NativeVsVariantKeyHash::operator()(
 }
 
 size_t ShaderManager::ShaderCacheKeyHash::operator()(const ShaderCacheKey& k) const noexcept {
-  return static_cast<size_t>(Mix64(k.ucode_hash ^ (uint64_t(k.type) * 0x9E3779B97F4A7C15ull)));
+  const uint64_t meta =
+      uint64_t(k.type) | (uint64_t(k.scale_x) << 8) | (uint64_t(k.scale_y) << 16);
+  return static_cast<size_t>(Mix64(k.ucode_hash ^ (meta * 0x9E3779B97F4A7C15ull)));
 }
 
 std::string ShaderManager::ValidateUcodeForAnalysis(std::span<const uint32_t> words) {
@@ -519,21 +521,38 @@ std::string ShaderManager::ValidateUcodeForAnalysis(std::span<const uint32_t> wo
 }
 
 void ShaderManager::EnsureTranslatorLocked() {
-  if (translator_) {
+  if (translator_1x_) {
     return;
   }
   rex::graphics::SpirvShaderTranslator::Features features =
       vulkan_device_ ? rex::graphics::SpirvShaderTranslator::Features(vulkan_device_)
                      : rex::graphics::SpirvShaderTranslator::Features(false);
-  translator_ = std::make_unique<rex::graphics::SpirvShaderTranslator>(
+  // Keep a dedicated 1x translator for unscaled utility/shadow draws alongside the scaled one.
+  translator_1x_ = std::make_unique<rex::graphics::SpirvShaderTranslator>(
       features, /*native_2x_msaa_with_attachments=*/false,
-      /*native_2x_msaa_no_attachments=*/false, /*edram_fragment_shader_interlock=*/false,
-      scale_x_, scale_y_);
+      /*native_2x_msaa_no_attachments=*/false, /*edram_fragment_shader_interlock=*/false, 1u, 1u);
+  if (scale_x_ > 1u || scale_y_ > 1u) {
+    translator_scaled_ = std::make_unique<rex::graphics::SpirvShaderTranslator>(
+        features, /*native_2x_msaa_with_attachments=*/false,
+        /*native_2x_msaa_no_attachments=*/false, /*edram_fragment_shader_interlock=*/false,
+        scale_x_, scale_y_);
+  } else {
+    translator_scaled_.reset();
+  }
   spirv_tools_ = std::make_unique<rex::ui::vulkan::SpirvToolsContext>();
   spirv_tools_ok_ = spirv_tools_->Initialize(features.spirv_version);
   if (!spirv_tools_ok_) {
     spirv_tools_.reset();
   }
+}
+
+rex::graphics::SpirvShaderTranslator& ShaderManager::GetTranslatorLocked(uint32_t scale_x,
+                                                                          uint32_t scale_y) {
+  EnsureTranslatorLocked();
+  if ((scale_x > 1u || scale_y > 1u) && translator_scaled_) {
+    return *translator_scaled_;
+  }
+  return *translator_1x_;
 }
 
 void ShaderManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device, uint32_t scale_x,
@@ -542,8 +561,11 @@ void ShaderManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devic
   vulkan_device_ = vulkan_device;
   scale_x_ = scale_x ? scale_x : 1u;
   scale_y_ = scale_y ? scale_y : 1u;
-  // Re-create translator if device features weren't known yet or scale changed.
-  translator_.reset();
+  // Re-create translators if device features weren't known yet or scale changed.
+  translator_1x_.reset();
+  translator_scaled_.reset();
+  analyzed_shaders_.clear();
+  depth_only_ps_spirv_.clear();
   if (spirv_tools_) {
     spirv_tools_->Shutdown();
     spirv_tools_.reset();
@@ -559,7 +581,8 @@ void ShaderManager::Shutdown() {
     spirv_tools_.reset();
   }
   spirv_tools_ok_ = false;
-  translator_.reset();
+  translator_1x_.reset();
+  translator_scaled_.reset();
   vulkan_device_ = nullptr;
   last_vs_variant_ = nullptr;
   vs_variants_.clear();
@@ -838,6 +861,7 @@ void ShaderManager::OnCreateVertexShader(uint8_t* base, uint32_t func_addr, uint
   std::lock_guard lock(mutex_);
   vs_by_addr_.erase(vs_obj_addr);
   GetOrRegisterVsLocked(base, vs_obj_addr, func_addr);
+  registry_generation_.fetch_add(1, std::memory_order_release);
 }
 
 void ShaderManager::OnCreatePixelShader(uint8_t* base, uint32_t func_addr, uint32_t ps_obj_addr) {
@@ -847,6 +871,7 @@ void ShaderManager::OnCreatePixelShader(uint8_t* base, uint32_t func_addr, uint3
   std::lock_guard lock(mutex_);
   ps_by_addr_.erase(ps_obj_addr);
   GetOrRegisterPsLocked(base, ps_obj_addr, func_addr);
+  registry_generation_.fetch_add(1, std::memory_order_release);
 }
 
 void ShaderManager::OnCreateVertexDeclaration(uint8_t* base, uint32_t /*elems_addr*/,
@@ -857,6 +882,7 @@ void ShaderManager::OnCreateVertexDeclaration(uint8_t* base, uint32_t /*elems_ad
   std::lock_guard lock(mutex_);
   vdecl_by_addr_.erase(vdecl_obj_addr);
   GetOrRegisterVDeclLocked(base, vdecl_obj_addr);
+  registry_generation_.fetch_add(1, std::memory_order_release);
 }
 
 void ShaderManager::OnResourceReleased(uint32_t res_addr) {
@@ -864,10 +890,12 @@ void ShaderManager::OnResourceReleased(uint32_t res_addr) {
     return;
   }
   std::lock_guard lock(mutex_);
-  vs_by_addr_.erase(res_addr);
-  ps_by_addr_.erase(res_addr);
-  vdecl_by_addr_.erase(res_addr);
+  const size_t removed = vs_by_addr_.erase(res_addr) + ps_by_addr_.erase(res_addr) +
+                         vdecl_by_addr_.erase(res_addr);
   last_vs_variant_ = nullptr;
+  if (removed != 0u) {
+    registry_generation_.fetch_add(1, std::memory_order_release);
+  }
 }
 
 const ShaderManager::PatchedVsVariant& ShaderManager::GetOrPatchVsVariantLocked(
@@ -936,8 +964,10 @@ const ShaderManager::PatchedVsVariant& ShaderManager::GetOrPatchVsVariantLocked(
 
 ShaderManager::CachedSpirvEntry* ShaderManager::GetOrAnalyzeShaderLocked(
     rex::graphics::xenos::ShaderType type, uint64_t ucode_hash,
-    std::span<const uint32_t> words_host) {
-  const ShaderCacheKey cache_key{ucode_hash, type};
+    std::span<const uint32_t> words_host, uint32_t scale_x, uint32_t scale_y) {
+  const ShaderCacheKey cache_key{
+      ucode_hash, type, static_cast<uint8_t>(scale_x ? scale_x : 1u),
+      static_cast<uint8_t>(scale_y ? scale_y : 1u)};
   if (auto it = analyzed_shaders_.find(cache_key); it != analyzed_shaders_.end()) {
     return &it->second;
   }
@@ -958,8 +988,9 @@ ShaderManager::CachedSpirvEntry* ShaderManager::GetOrAnalyzeShaderLocked(
   return &it->second;
 }
 
-std::span<const uint32_t> ShaderManager::GetOrTranslateSpirvLocked(CachedSpirvEntry& entry,
-                                                                   uint64_t mod_value) {
+std::span<const uint32_t> ShaderManager::GetOrTranslateSpirvLocked(
+    CachedSpirvEntry& entry, uint64_t mod_value,
+    rex::graphics::SpirvShaderTranslator& translator) {
   if (auto it = entry.spirv_by_mod.find(mod_value); it != entry.spirv_by_mod.end()) {
     return it->second;
   }
@@ -968,7 +999,7 @@ std::span<const uint32_t> ShaderManager::GetOrTranslateSpirvLocked(CachedSpirvEn
   if (!tr) {
     return {};
   }
-  if (!translator_->TranslateAnalyzedShader(*tr) || !tr->is_valid()) {
+  if (!translator.TranslateAnalyzedShader(*tr) || !tr->is_valid()) {
     std::string reason;
     for (const auto& err : tr->errors()) {
       if (!reason.empty()) reason += "; ";
@@ -1013,7 +1044,8 @@ TranslatedShader ShaderManager::GetPixelShader(uint8_t* base, uint32_t dev,
 bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
                                        rex::graphics::xenos::PrimitiveType prim_type,
                                        std::optional<uint8_t> override_stream0_dword_stride,
-                                       TranslatedShader& out_vs, TranslatedShader& out_ps) {
+                                       TranslatedShader& out_vs, TranslatedShader& out_ps,
+                                       uint32_t draw_scale_x, uint32_t draw_scale_y) {
   out_vs = {};
   out_ps = {};
   if (!base || !IsPlausibleGuestAddr(dev)) {
@@ -1044,6 +1076,10 @@ bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
 
   std::lock_guard lock(mutex_);
   EnsureTranslatorLocked();
+  const bool use_scaled = (draw_scale_x > 1u || draw_scale_y > 1u) && translator_scaled_;
+  const uint32_t eff_sx = use_scaled ? scale_x_ : 1u;
+  const uint32_t eff_sy = use_scaled ? scale_y_ : 1u;
+  rex::graphics::SpirvShaderTranslator& translator = GetTranslatorLocked(eff_sx, eff_sy);
 
   auto vs = GetOrRegisterVsLocked(base, vs_addr, 0u);
   if (!vs) {
@@ -1062,7 +1098,8 @@ bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
       *vs, slot_idx, vdecl.get(), strides, ps.get(), interp_mismatch, false);
 
   CachedSpirvEntry* vs_entry = GetOrAnalyzeShaderLocked(
-      rex::graphics::xenos::ShaderType::kVertex, variant.ucode_hash, variant.words_host);
+      rex::graphics::xenos::ShaderType::kVertex, variant.ucode_hash, variant.words_host,
+      eff_sx, eff_sy);
   if (!vs_entry) {
     return false;
   }
@@ -1081,7 +1118,7 @@ bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
   uint32_t interpolator_mask = 0u;
   if (ps && !ps->ucode_words.empty()) {
     ps_entry = GetOrAnalyzeShaderLocked(rex::graphics::xenos::ShaderType::kPixel, ps->ucode_hash,
-                                        ps->ucode_words);
+                                        ps->ucode_words, eff_sx, eff_sy);
     if (ps_entry) {
       interpolator_mask =
           vs_entry->shader->writes_interpolators() &
@@ -1093,7 +1130,7 @@ bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
 
   // VS modification (matches VulkanPipelineCache::GetCurrentVertexShaderModification).
   rex::graphics::SpirvShaderTranslator::Modification vs_mod(
-      translator_->GetDefaultVertexShaderModification(
+      translator.GetDefaultVertexShaderModification(
           vs_entry->shader->GetDynamicAddressableRegisterCount(sq_prog.vs_num_reg),
           rex::graphics::Shader::HostVertexShaderType::kVertex));
   vs_mod.vertex.interpolator_mask = interpolator_mask;
@@ -1124,7 +1161,7 @@ bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
                (vs_entry->shader->writes_point_size_edge_flag_kill_vertex() & 0b100u) &&
                !clip_cntl.vtx_kill_or);
 
-  out_vs.spirv_words = GetOrTranslateSpirvLocked(*vs_entry, vs_mod.value);
+  out_vs.spirv_words = GetOrTranslateSpirvLocked(*vs_entry, vs_mod.value, translator);
   out_vs.ucode_hash = variant.ucode_hash;
   out_vs.modification = vs_mod.value;
   out_vs.shader = vs_entry->shader.get();
@@ -1135,7 +1172,7 @@ bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
 
   if (ps_entry) {
     rex::graphics::SpirvShaderTranslator::Modification ps_mod(
-        translator_->GetDefaultPixelShaderModification(
+        translator.GetDefaultPixelShaderModification(
             ps_entry->shader->GetDynamicAddressableRegisterCount(sq_prog.ps_num_reg)));
     ps_mod.pixel.interpolator_mask = interpolator_mask;
     ps_mod.pixel.interpolators_centroid =
@@ -1159,7 +1196,7 @@ bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
           rex::graphics::SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers;
     }
 
-    out_ps.spirv_words = GetOrTranslateSpirvLocked(*ps_entry, ps_mod.value);
+    out_ps.spirv_words = GetOrTranslateSpirvLocked(*ps_entry, ps_mod.value, translator);
     out_ps.ucode_hash = ps->ucode_hash;
     out_ps.modification = ps_mod.value;
     out_ps.shader = ps_entry->shader.get();
@@ -1172,7 +1209,7 @@ bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
     const auto mode = DepthStencilMode::kEarlyHint;
     auto it = depth_only_ps_spirv_.find(uint32_t(mode));
     if (it == depth_only_ps_spirv_.end()) {
-      std::vector<uint8_t> bin = translator_->CreateDepthOnlyFragmentShader(mode);
+      std::vector<uint8_t> bin = translator_1x_->CreateDepthOnlyFragmentShader(mode);
       if (bin.size() >= 20 && (bin.size() % 4u) == 0u) {
         std::vector<uint32_t> words(bin.size() / 4u);
         std::memcpy(words.data(), bin.data(), bin.size());
@@ -1292,10 +1329,11 @@ void ShaderManager::OnCreateShaderForTest(bool is_pixel, uint8_t* base, uint32_t
 
   const uint32_t dyn_regs = shader.GetDynamicAddressableRegisterCount(
       rex::graphics::xenos::kMaxShaderTempRegisters - 1u);
+  rex::graphics::SpirvShaderTranslator& translator = GetTranslatorLocked(1u, 1u);
   rex::graphics::SpirvShaderTranslator::Modification mod;
   if (is_pixel) {
     mod = rex::graphics::SpirvShaderTranslator::Modification(
-        translator_->GetDefaultPixelShaderModification(dyn_regs));
+        translator.GetDefaultPixelShaderModification(dyn_regs));
     const uint32_t max_interp = std::min<uint32_t>(
         shader.uses_register_dynamic_addressing() ? rex::graphics::xenos::kMaxInterpolators
                                                   : shader.register_static_address_bound(),
@@ -1303,7 +1341,7 @@ void ShaderManager::OnCreateShaderForTest(bool is_pixel, uint8_t* base, uint32_t
     mod.pixel.interpolator_mask = max_interp ? ((uint32_t(1) << max_interp) - 1u) : 0u;
   } else {
     mod = rex::graphics::SpirvShaderTranslator::Modification(
-        translator_->GetDefaultVertexShaderModification(dyn_regs));
+        translator.GetDefaultVertexShaderModification(dyn_regs));
     mod.vertex.interpolator_mask = shader.writes_interpolators();
   }
 
@@ -1313,7 +1351,7 @@ void ShaderManager::OnCreateShaderForTest(bool is_pixel, uint8_t* base, uint32_t
     return;
   }
 
-  const bool translated = translator_->TranslateAnalyzedShader(*translation);
+  const bool translated = translator.TranslateAnalyzedShader(*translation);
   if (!translated || !translation->is_valid()) {
     std::string reason;
     for (const auto& err : translation->errors()) {

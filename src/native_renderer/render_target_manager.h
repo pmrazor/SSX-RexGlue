@@ -104,9 +104,15 @@ enum class AliasCategory : uint8_t {
   kCount,
 };
 
-// Single routing point for guest -> host render-target resolution scaling (1x until M4).
-inline constexpr RtScale GetRenderTargetScale(const RenderTargetKey& /*key*/) noexcept {
-  return {1u, 1u};
+// Predicate identifying screen-proportional 2D targets (1280x720, 1120x584, 560x292,
+// 280x146, 800x480, 480x270; aspect ~1.67..1.98) while keeping fixed world-space
+// and utility targets at 1x (1024x1024, 1024x3072 shadow atlas, 128x128 snow trail,
+// 16x16 luminance/utility, square/portrait/tiny targets).
+inline bool IsScreenProportionalSize(uint32_t guest_width, uint32_t guest_height) noexcept {
+  if (guest_width < 256u || guest_height < 128u || guest_width <= guest_height) {
+    return false;
+  }
+  return guest_width * 10u >= guest_height * 15u && guest_width * 10u <= guest_height * 22u;
 }
 
 // Clamps a guest-pixel rectangle to [0, guest_limit_w] x [0, guest_limit_h] and maps it to host
@@ -172,8 +178,10 @@ class RenderTargetManager {
   RenderTargetManager(const RenderTargetManager&) = delete;
   RenderTargetManager& operator=(const RenderTargetManager&) = delete;
 
-  bool Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device);
+  bool Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device, uint32_t resolution_scale = 1);
   void Shutdown();
+  uint32_t resolution_scale() const noexcept { return resolution_scale_; }
+  RtScale GetRenderTargetScale(const RenderTargetKey& key) const noexcept;
 
   // Returns the render target for `key`, creating it (and recording a clear to
   // zero into `cmd`) if needed. Must be called outside dynamic rendering.
@@ -306,6 +314,7 @@ class RenderTargetManager {
   bool HasDirtyStencilInRange(const RenderTarget& dst) const noexcept;
 
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
+  uint32_t resolution_scale_ = 1;
   std::unordered_map<RenderTargetKey, std::unique_ptr<RenderTarget>, RenderTargetKey::Hasher>
       targets_;
   uint64_t write_seq_counter_ = 0;

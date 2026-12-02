@@ -55,6 +55,8 @@ inline uint64_t PerfNowNs() noexcept {
 
 struct PerfCounters {
   std::array<std::atomic<uint64_t>, size_t(PerfStage::kCount)> stage_ns{};
+  // Non-atomic stages accumulated strictly on the guest render thread under gpu_mutex_.
+  std::array<uint64_t, size_t(PerfStage::kCount)> draw_stage_ns{};
   uint64_t draw_hook_ns = 0;  // wall time inside draw hooks (incl. mutex wait)
   uint64_t draw_calls = 0;
   uint64_t draws_done = 0;
@@ -81,7 +83,7 @@ class PerfLap {
   void Mark(PerfStage stage) noexcept {
     if (enabled_) {
       const uint64_t now = PerfNowNs();
-      counters_.stage_ns[size_t(stage)].fetch_add(now - last_, std::memory_order_relaxed);
+      counters_.draw_stage_ns[size_t(stage)] += (now - last_);
       last_ = now;
     }
   }

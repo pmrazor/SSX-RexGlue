@@ -689,7 +689,8 @@ uint64_t EstimateGuestBaseUpperBoundBytes(const TextureKey& key, const FormatInf
 TextureManager::~TextureManager() { Shutdown(); }
 
 bool TextureManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device,
-                                rex::ui::vulkan::VulkanSubmissionTracker* submission_tracker) {
+                                rex::ui::vulkan::VulkanSubmissionTracker* submission_tracker,
+                                uint32_t resolution_scale) {
   if (initialized_) {
     return true;
   }
@@ -699,6 +700,7 @@ bool TextureManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
 
   vulkan_device_ = vulkan_device;
   submission_tracker_ = submission_tracker;
+  resolution_scale_ = std::clamp(resolution_scale, 1u, 3u);
 
   const std::string dump_path = REXCVAR_GET(ssx_native_texture_dump);
   dump_enabled_ = !dump_path.empty();
@@ -750,16 +752,14 @@ bool TextureManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   }
 
   initialized_ = true;
-  REXLOG_INFO("TextureManager: Initialized (dump_dir='{}')",
+  REXLOG_INFO("TextureManager: Initialized (scale={}x, dump_dir='{}')", resolution_scale_,
               dump_enabled_ ? dump_dir_.string() : "<disabled>");
   return true;
 }
 
 void TextureManager::Shutdown() {
-  if (memory_ && invalidation_handle_) {
-    memory_->UnregisterPhysicalMemoryInvalidationCallback(invalidation_handle_);
-    invalidation_handle_ = nullptr;
-  }
+  watcher_ = nullptr;
+  use_texture_watch_ = false;
   if (!vulkan_device_) {
     return;
   }
@@ -782,6 +782,17 @@ void TextureManager::Shutdown() {
     rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, buf.memory);
   }
   deferred_destroy_buffers_.clear();
+  for (DeferredDestroyImage& img : deferred_destroy_images_) {
+    for (VkImageView view : img.views) {
+      if (view != VK_NULL_HANDLE) {
+        dfn.vkDestroyImageView(device, view, nullptr);
+      }
+    }
+    if (vma_allocator_ != VK_NULL_HANDLE && img.image != VK_NULL_HANDLE) {
+      vmaDestroyImage(vma_allocator_, img.image, img.allocation);
+    }
+  }
+  deferred_destroy_images_.clear();
   pending_desc_frees_.clear();
 
   if (readback_mapped_ && readback_buffer_memory_ != VK_NULL_HANDLE) {
@@ -1260,139 +1271,59 @@ void TextureManager::LogPerfStats() {
   if (now_ns - stat_last_log_ns_ < 1000000000ull) {
     return;
   }
+  const uint64_t cb_total = watcher_ ? watcher_->stat_callbacks() : 0u;
+  const uint64_t cb_pages_total = watcher_ ? watcher_->stat_callback_pages() : 0u;
+  const uint64_t scans_total = watcher_ ? watcher_->stat_scans() : 0u;
   REXLOG_INFO(
       "TexStats: frames={} entries={} hash_calls={} hash_MiB={:.1f} hash_ms={:.2f} "
       "dirty_uploads={} identical_skips={} arms={} scans={} cb_calls={} cb_pages={} uploads={} "
       "upload_ms={:.2f}",
       stat_frames_, textures_.size(), stat_hash_calls_, double(stat_hash_bytes_) / 1048576.0,
       double(stat_hash_ns_) / 1e6, stat_dirty_uploads_, stat_identical_skips_, stat_arm_calls_,
-      stat_scans_, stat_callbacks_.exchange(0), stat_callback_pages_.exchange(0), stat_uploads_,
+      scans_total - prev_watcher_scans_, cb_total - prev_watcher_callbacks_,
+      cb_pages_total - prev_watcher_callback_pages_, stat_uploads_,
       double(stat_upload_ns_) / 1e6);
+  prev_watcher_callbacks_ = cb_total;
+  prev_watcher_callback_pages_ = cb_pages_total;
+  prev_watcher_scans_ = scans_total;
   stat_hash_calls_ = stat_hash_bytes_ = stat_hash_ns_ = stat_dirty_uploads_ =
-      stat_identical_skips_ = stat_arm_calls_ = stat_scans_ = stat_frames_ = stat_uploads_ =
+      stat_identical_skips_ = stat_arm_calls_ = stat_frames_ = stat_uploads_ =
           stat_upload_ns_ = 0;
   stat_last_log_ns_ = now_ns;
   stat_dirty_log_budget_ = 4;
 }
 
-void TextureManager::SetMemory(rex::memory::Memory* memory) {
-  if (memory_ == memory) {
-    return;
-  }
-  if (memory_ && invalidation_handle_) {
-    memory_->UnregisterPhysicalMemoryInvalidationCallback(invalidation_handle_);
-    invalidation_handle_ = nullptr;
-  }
+void TextureManager::SetMemory(rex::memory::Memory* memory, PhysicalWriteWatcher* watcher) {
   memory_ = memory;
-  if (memory_ && REXCVAR_GET(ssx_native_texture_watch)) {
-    if (!page_epoch_) {
-      page_epoch_ = std::make_unique<std::atomic<uint32_t>[]>(kPhysicalPages);
-      for (uint32_t i = 0; i < kPhysicalPages; ++i) {
-        page_epoch_[i].store(0, std::memory_order_relaxed);
-      }
-    }
-    invalidation_handle_ =
-        memory_->RegisterPhysicalMemoryInvalidationCallback(&MemoryInvalidationThunk, this);
-  }
-}
-
-std::pair<uint32_t, uint32_t> TextureManager::MemoryInvalidationThunk(void* context,
-                                                                       uint32_t start,
-                                                                       uint32_t length,
-                                                                       bool exact_range) {
-  // Unwatch (and treat as written) the touched pages, widened to 64 KiB blocks unless the exact
-  // range is required: CPU code rewriting a dynamic texture touches many pages per frame, and one
-  // fault per 4 KiB page is expensive. Guest physical allocations are 64 KiB aligned. Entries
-  // re-arm themselves when next used.
-  const uint32_t align = exact_range ? 0xFFFu : 0xFFFFu;
-  const uint32_t first = start & ~align;
-  const uint32_t last_excl = uint32_t(std::min<uint64_t>(
-      (uint64_t(start) + length + align) & ~uint64_t(align), 0x20000000ull));
-  static_cast<TextureManager*>(context)->OnPhysicalWrite(first, last_excl - first);
-  return {first, last_excl - first};
-}
-
-void TextureManager::OnPhysicalWrite(uint32_t start, uint32_t length) {
-  if (length == 0u || start >= kPhysicalMemBytes) {
-    return;
-  }
-  const uint32_t end = uint32_t(std::min<uint64_t>(uint64_t(start) + length, kPhysicalMemBytes));
-  const uint32_t epoch = write_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1u;
-  const uint32_t first_page = start >> 12;
-  const uint32_t last_page = (end - 1u) >> 12;
-  for (uint32_t p = first_page; p <= last_page; ++p) {
-    page_epoch_[p].store(epoch, std::memory_order_release);
-  }
-  stat_callbacks_.fetch_add(1, std::memory_order_relaxed);
-  stat_callback_pages_.fetch_add(last_page - first_page + 1u, std::memory_order_relaxed);
+  watcher_ = watcher;
+  use_texture_watch_ =
+      watcher_ != nullptr && watcher_->is_attached() && REXCVAR_GET(ssx_native_texture_watch);
 }
 
 void TextureManager::ArmEntry(TextureEntry& entry) {
-  if (!invalidation_handle_ || !memory_) {
+  if (!use_texture_watch_ || !watcher_ || !watcher_->is_attached()) {
     entry.watched = false;
     return;
   }
   // Snapshot the epoch before arming and before the data is read: a write after this point
   // either faults (and bumps the epoch) or is already visible to the upcoming upload.
-  entry.watch_epoch = write_epoch_.load(std::memory_order_acquire);
+  entry.watch_epoch = watcher_->current_epoch();
   entry.checked_epoch = entry.watch_epoch;
-  const auto arm = [&](uint32_t page, uint32_t bytes) {
-    if (page == 0u || bytes == 0u) {
-      return;
-    }
-    const uint32_t phys = page << 12;
-    if (phys >= kPhysicalMemBytes) {
-      return;
-    }
-    const uint32_t len = std::min(bytes, kPhysicalMemBytes - phys);
-    memory_->EnablePhysicalMemoryAccessCallbacks(phys, (len + 0xFFFu) & ~0xFFFu, true, false);
-  };
-  arm(entry.key.base_page, entry.guest_layout.base.level_data_extent_bytes);
-  arm(entry.key.mip_page, entry.guest_layout.mips_total_extent_bytes);
+  watcher_->ArmPageRange(entry.key.base_page, entry.guest_layout.base.level_data_extent_bytes);
+  watcher_->ArmPageRange(entry.key.mip_page, entry.guest_layout.mips_total_extent_bytes);
   entry.watched = true;
   ++stat_arm_calls_;
 }
 
 bool TextureManager::IsEntryDirty(TextureEntry& entry) {
-  if (!entry.watched) {
+  if (!entry.watched || !watcher_ || !watcher_->is_attached()) {
     return true;
   }
-  const uint32_t global_epoch = write_epoch_.load(std::memory_order_acquire);
-  if (global_epoch == entry.checked_epoch) {
-    return false;
-  }
-  ++stat_scans_;
-  last_dirty_first_page_ = UINT32_MAX;
-  last_dirty_last_page_ = UINT32_MAX;
-  last_dirty_page_count_ = 0;
-  last_dirty_is_mips_ = false;
-  const auto scan = [&](uint32_t page, uint32_t bytes, bool is_mips) {
-    if (page == 0u || bytes == 0u || (page << 12) >= kPhysicalMemBytes) {
-      return false;
-    }
-    const uint32_t last =
-        std::min<uint32_t>(page + ((bytes - 1u) >> 12), kPhysicalPages - 1u);
-    bool dirty = false;
-    for (uint32_t p = page; p <= last; ++p) {
-      // Signed distance handles epoch wrap-around.
-      if (int32_t(page_epoch_[p].load(std::memory_order_acquire) - entry.watch_epoch) > 0) {
-        if (last_dirty_first_page_ == UINT32_MAX) {
-          last_dirty_first_page_ = p;
-        }
-        last_dirty_last_page_ = p;
-        ++last_dirty_page_count_;
-        last_dirty_is_mips_ = is_mips;
-        dirty = true;
-      }
-    }
-    return dirty;
-  };
-  if (scan(entry.key.base_page, entry.guest_layout.base.level_data_extent_bytes, false) ||
-      scan(entry.key.mip_page, entry.guest_layout.mips_total_extent_bytes, true)) {
-    return true;
-  }
-  entry.checked_epoch = global_epoch;
-  return false;
+  return watcher_->IsPageRangesDirty(
+      entry.key.base_page, entry.guest_layout.base.level_data_extent_bytes,
+      entry.key.mip_page, entry.guest_layout.mips_total_extent_bytes,
+      entry.watch_epoch, entry.checked_epoch, &last_dirty_first_page_,
+      &last_dirty_last_page_, &last_dirty_page_count_, &last_dirty_is_mips_);
 }
 
 void TextureManager::BeginFrame() {
@@ -1425,6 +1356,19 @@ void TextureManager::Reclaim(uint64_t completed_submission_index) {
       rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, b.buffer);
       rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, b.memory);
       deferred_destroy_buffers_.pop_front();
+    }
+    while (!deferred_destroy_images_.empty() &&
+           deferred_destroy_images_.front().submission_index <= completed_submission_index) {
+      DeferredDestroyImage& img = deferred_destroy_images_.front();
+      for (VkImageView view : img.views) {
+        if (view != VK_NULL_HANDLE) {
+          dfn.vkDestroyImageView(device, view, nullptr);
+        }
+      }
+      if (vma_allocator_ != VK_NULL_HANDLE && img.image != VK_NULL_HANDLE) {
+        vmaDestroyImage(vma_allocator_, img.image, img.allocation);
+      }
+      deferred_destroy_images_.pop_front();
     }
   }
 }
@@ -1475,7 +1419,8 @@ xenos::xe_gpu_texture_fetch_t TextureManager::ReadFetchConstantFromD3DTexture(
 bool TextureManager::BuildTextureKey(const xenos::xe_gpu_texture_fetch_t& fetch,
                                      TextureKey& key_out,
                                      uint8_t& swizzled_signs_out,
-                                     FetchRejectReason* reject_reason_out) const {
+                                     FetchRejectReason* reject_reason_out,
+                                     uint8_t* mip_min_level_out) const {
   key_out.MakeInvalid();
   swizzled_signs_out = uint8_t(xenos::TextureSign::kUnsigned) * uint8_t(0b01010101u);
   if (reject_reason_out) {
@@ -1527,10 +1472,14 @@ bool TextureManager::BuildTextureKey(const xenos::xe_gpu_texture_fetch_t& fetch,
   uint32_t depth_or_array_size_minus_1 = 0;
   uint32_t base_page = 0;
   uint32_t mip_page = 0;
+  uint32_t mip_min_level = 0;
   uint32_t mip_max_level = 0;
   texture_util::GetSubresourcesFromFetchConstant(fetch, &width_minus_1, &height_minus_1,
                                                  &depth_or_array_size_minus_1, &base_page,
-                                                 &mip_page, nullptr, &mip_max_level);
+                                                 &mip_page, &mip_min_level, &mip_max_level);
+  if (mip_min_level_out) {
+    *mip_min_level_out = uint8_t(mip_min_level);
+  }
   if (base_page == 0u && mip_page == 0u) {
     return reject(FetchRejectReason::kNoPages);
   }
@@ -1726,9 +1675,16 @@ bool TextureManager::IsSignedVersionSeparateForFormat(const TextureKey& key) con
   return !pair.unsigned_signed_compatible;
 }
 
-TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey& key) {
+TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey& key,
+                                                                 RtScale desired_scale,
+                                                                 bool exact_scale) {
+  desired_scale.x = std::max(desired_scale.x, 1u);
+  desired_scale.y = std::max(desired_scale.y, 1u);
   auto it = textures_.find(key);
-  if (it != textures_.end()) {
+  const bool recreating = (it != textures_.end()) && exact_scale &&
+                          (it->second.scale_x != desired_scale.x ||
+                           it->second.scale_y != desired_scale.y);
+  if (it != textures_.end() && !recreating) {
     return &it->second;
   }
 
@@ -1751,46 +1707,51 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
     return nullptr;
   }
 
-  const texture_util::TextureGuestLayout guest_layout = key.GetGuestLayout();
+  const texture_util::TextureGuestLayout guest_layout =
+      recreating ? it->second.guest_layout : key.GetGuestLayout();
   const uint32_t base_bytes = guest_layout.base.level_data_extent_bytes;
   const uint32_t mips_bytes = guest_layout.mips_total_extent_bytes;
-  if (!extent_warning_logged_) {
-    const FormatInfo* guest_format_info = FormatInfo::Get(key.format);
-    const uint64_t expected_base_bytes =
-        guest_format_info ? EstimateGuestBaseUpperBoundBytes(key, *guest_format_info) : 0u;
-    // A mip chain can't address more than the base level, but packed mips and tiled padding
-    // make the bound fuzzy - allow several times the base bound before warning.
-    const uint64_t expected_mips_bytes = expected_base_bytes * std::max(key.mip_max_level, 1u);
-    const uint64_t extent_limit = expected_base_bytes * 4u + (UINT64_C(1) << 20);
-    const uint64_t mips_limit = expected_mips_bytes * 4u + (UINT64_C(1) << 20);
-    if (expected_base_bytes != 0u && (base_bytes > extent_limit || mips_bytes > mips_limit)) {
-      extent_warning_logged_ = true;
-      REXLOG_WARN(
-          "TextureManager: guest extent looks implausible for {}x{}x{} {} fmt={} tiled={} "
-          "pitch={} base_page={:#x}: base_bytes={} (fit <= {}), mips_bytes={} (fit <= {}); "
-          "check the fetch constant layout/depth decode",
-          key.GetWidth(), key.GetHeight(), key.GetDepthOrArraySize(),
-          DimensionShortName(key.dimension, key.GetDepthOrArraySize()),
-          guest_format_info ? guest_format_info->name : "unknown", uint32_t(key.tiled),
-          key.pitch << 5, uint32_t(key.base_page), base_bytes, extent_limit, mips_bytes,
-          mips_limit);
+  if (!recreating) {
+    if (!extent_warning_logged_) {
+      const FormatInfo* guest_format_info = FormatInfo::Get(key.format);
+      const uint64_t expected_base_bytes =
+          guest_format_info ? EstimateGuestBaseUpperBoundBytes(key, *guest_format_info) : 0u;
+      // A mip chain can't address more than the base level, but packed mips and tiled padding
+      // make the bound fuzzy - allow several times the base bound before warning.
+      const uint64_t expected_mips_bytes = expected_base_bytes * std::max(key.mip_max_level, 1u);
+      const uint64_t extent_limit = expected_base_bytes * 4u + (UINT64_C(1) << 20);
+      const uint64_t mips_limit = expected_mips_bytes * 4u + (UINT64_C(1) << 20);
+      if (expected_base_bytes != 0u && (base_bytes > extent_limit || mips_bytes > mips_limit)) {
+        extent_warning_logged_ = true;
+        REXLOG_WARN(
+            "TextureManager: guest extent looks implausible for {}x{}x{} {} fmt={} tiled={} "
+            "pitch={} base_page={:#x}: base_bytes={} (fit <= {}), mips_bytes={} (fit <= {}); "
+            "check the fetch constant layout/depth decode",
+            key.GetWidth(), key.GetHeight(), key.GetDepthOrArraySize(),
+            DimensionShortName(key.dimension, key.GetDepthOrArraySize()),
+            guest_format_info ? guest_format_info->name : "unknown", uint32_t(key.tiled),
+            key.pitch << 5, uint32_t(key.base_page), base_bytes, extent_limit, mips_bytes,
+            mips_limit);
+      }
     }
-  }
-  if (base_bytes > 0u) {
-    const uint64_t base_start = uint64_t(key.base_page) << 12;
-    if (base_start + rex::align(uint64_t(base_bytes), uint64_t(16)) > 0x20000000ull) {
-      return nullptr;
+    if (base_bytes > 0u) {
+      const uint64_t base_start = uint64_t(key.base_page) << 12;
+      if (base_start + rex::align(uint64_t(base_bytes), uint64_t(16)) > 0x20000000ull) {
+        return nullptr;
+      }
     }
-  }
-  if (mips_bytes > 0u) {
-    const uint64_t mips_start = uint64_t(key.mip_page) << 12;
-    if (mips_start + rex::align(uint64_t(mips_bytes), uint64_t(16)) > 0x20000000ull) {
-      return nullptr;
+    if (mips_bytes > 0u) {
+      const uint64_t mips_start = uint64_t(key.mip_page) << 12;
+      if (mips_start + rex::align(uint64_t(mips_bytes), uint64_t(16)) > 0x20000000ull) {
+        return nullptr;
+      }
     }
   }
 
   const bool is_3d = key.dimension == xenos::DataDimension::k3D;
   const uint32_t depth_or_layers = key.GetDepthOrArraySize();
+  const uint32_t host_w = key.GetWidth() * desired_scale.x;
+  const uint32_t host_h = key.GetHeight() * desired_scale.y;
 
   VkFormatProperties fmt_props{};
   vulkan_device_->vulkan_instance()->functions().vkGetPhysicalDeviceFormatProperties(
@@ -1808,8 +1769,8 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
   }
   image_info.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
   image_info.format = formats[0];
-  image_info.extent.width = key.GetWidth();
-  image_info.extent.height = key.GetHeight();
+  image_info.extent.width = host_w;
+  image_info.extent.height = host_h;
   image_info.extent.depth = is_3d ? depth_or_layers : 1u;
   image_info.mipLevels = key.mip_max_level + 1u;
   image_info.arrayLayers = is_3d ? 1u : depth_or_layers;
@@ -1838,9 +1799,41 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
   VmaAllocation allocation = VK_NULL_HANDLE;
   if (vmaCreateImage(vma_allocator_, &image_info, &alloc_info, &image, &allocation, nullptr) !=
       VK_SUCCESS) {
-    REXLOG_ERROR("TextureManager: vmaCreateImage failed ({}x{} fmt={})", key.GetWidth(),
-                 key.GetHeight(), FormatInfo::Get(key.format)->name);
+    REXLOG_ERROR("TextureManager: vmaCreateImage failed ({}x{} fmt={})", host_w, host_h,
+                 FormatInfo::Get(key.format)->name);
     return nullptr;
+  }
+
+  if (recreating) {
+    TextureEntry& entry = it->second;
+    DeferredDestroyImage old_img{};
+    old_img.image = entry.image;
+    old_img.allocation = entry.allocation;
+    old_img.views.reserve(entry.views.size());
+    for (const auto& [vk, view] : entry.views) {
+      if (view != VK_NULL_HANDLE) {
+        old_img.views.push_back(view);
+      }
+    }
+    old_img.submission_index =
+        submission_tracker_
+            ? std::max(entry.last_usage_submission, submission_tracker_->GetCurrentSubmission())
+            : 0u;
+    if (old_img.image != VK_NULL_HANDLE || !old_img.views.empty()) {
+      deferred_destroy_images_.push_back(std::move(old_img));
+    }
+    entry.views.clear();
+    entry.image = image;
+    entry.allocation = allocation;
+    entry.host_width = host_w;
+    entry.host_height = host_h;
+    entry.scale_x = uint8_t(desired_scale.x);
+    entry.scale_y = uint8_t(desired_scale.y);
+    entry.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    entry.uploaded = false;
+    entry.invalidated = true;
+    fast_resolve_.fill({});
+    return &entry;
   }
 
   auto [inserted_it, inserted] = textures_.emplace(key, TextureEntry{});
@@ -1856,6 +1849,10 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
   entry.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
   entry.uploaded = false;
   entry.invalidated = true;
+  entry.host_width = host_w;
+  entry.host_height = host_h;
+  entry.scale_x = uint8_t(desired_scale.x);
+  entry.scale_y = uint8_t(desired_scale.y);
 
   if (REXCVAR_GET(ssx_native_texture_stats)) {
     REXLOG_INFO(
@@ -1867,10 +1864,7 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
         key.pitch << 5, uint32_t(key.base_page), base_bytes, mips_bytes);
   }
 
-  {
-    std::lock_guard stats_lock(stats_mutex_);
-    ++distinct_by_format_[uint32_t(key.format) & 0x3Fu];
-  }
+  ++distinct_by_format_[uint32_t(key.format) & 0x3Fu];
   return &entry;
 }
 
@@ -2686,7 +2680,6 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
                                                    const FetchDiagContext* diag) {
   TextureHandle out{};
   if (!initialized_ || !vulkan_device_ || !submission_tracker_) {
-    std::lock_guard stats_lock(stats_mutex_);
     ++total_resolve_calls_;
     return out;
   }
@@ -2699,7 +2692,6 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
   // (BindingInfoFromFetchConstant returns an invalid key), so bind null silently
   // and keep them out of invalid_fetch.
   if (fetch.type != xenos::FetchConstantType::kTexture) {
-    std::lock_guard stats_lock(stats_mutex_);
     ++total_resolve_calls_;
     ++total_unbound_fetch_;
     RecordFetchRejectLocked(fetch, FetchRejectReason::kNotTexture, diag);
@@ -2709,23 +2701,27 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
   static_assert(sizeof(xenos::xe_gpu_texture_fetch_t) == sizeof(uint32_t) * 6);
   std::array<uint32_t, 6> fetch_dwords;
   std::memcpy(fetch_dwords.data(), &fetch, sizeof(fetch_dwords));
-  FastResolveEntry& fast =
-      fast_resolve_[uint32_t(XXH3_64bits(fetch_dwords.data(), sizeof(fetch_dwords))) &
-                    (kFastResolveCacheSize - 1u)];
+  uint32_t fast_hash = fetch_dwords[0] ^ (fetch_dwords[1] * 0x9E3779B1u) ^
+                       (fetch_dwords[2] * 0x85EBCA77u) ^ (fetch_dwords[3] * 0xC2B2AE3Du) ^
+                       (fetch_dwords[4] * 0x27D4EB2Fu) ^ (fetch_dwords[5] * 0x165667B1u);
+  fast_hash ^= fast_hash >> 16;
+  FastResolveEntry& fast = fast_resolve_[fast_hash & (kFastResolveCacheSize - 1u)];
   if (fast.entry && fast.dwords == fetch_dwords) {
     // Same conditions under which the full path below neither uploads nor rehashes.
-    const TextureEntry& e = *fast.entry;
+    TextureEntry& e = *fast.entry;
     if (e.uploaded && !e.invalidated && e.gpu_resident == fast.gpu_resident &&
         e.resolved_rb_swapped == fast.resolved_rb_swapped && e.image == fast.handle.image) {
       bool clean = e.gpu_resident;
       if (!clean) {
-        clean = invalidation_handle_ != nullptr
+        clean = use_texture_watch_
                     ? (e.watched &&
-                       write_epoch_.load(std::memory_order_acquire) == e.checked_epoch)
+                       watcher_->IsPageRangesCleanFast(
+                           e.key.base_page, e.guest_layout.base.level_data_extent_bytes,
+                           e.key.mip_page, e.guest_layout.mips_total_extent_bytes,
+                           e.watch_epoch, e.checked_epoch))
                     : e.last_validated_frame == current_frame_;
       }
       if (clean) {
-        std::lock_guard stats_lock(stats_mutex_);
         ++total_resolve_calls_;
         ++total_cache_hits_;
         ++total_fast_hits_;
@@ -2733,16 +2729,13 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
       }
     }
   }
-  {
-    std::lock_guard stats_lock(stats_mutex_);
-    ++total_resolve_calls_;
-  }
+  ++total_resolve_calls_;
 
   TextureKey key;
   uint8_t swizzled_signs = 0;
+  uint8_t mip_min_level = 0;
   FetchRejectReason reject_reason = FetchRejectReason::kNotTexture;
-  if (!BuildTextureKey(fetch, key, swizzled_signs, &reject_reason)) {
-    std::lock_guard stats_lock(stats_mutex_);
+  if (!BuildTextureKey(fetch, key, swizzled_signs, &reject_reason, &mip_min_level)) {
     ++total_invalid_fetch_;
     RecordFetchRejectLocked(fetch, reject_reason, diag);
     return out;
@@ -2754,14 +2747,13 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
     key.signed_separate = 1;
   }
 
-  TextureEntry* entry = FindOrCreateEntry(key);
+  TextureEntry* entry = FindOrCreateEntry(key, {1u, 1u}, /*exact_scale=*/false);
   if (!entry) {
-    std::lock_guard stats_lock(stats_mutex_);
     ++total_upload_failures_;
     return out;
   }
 
-  const bool use_watch = invalidation_handle_ != nullptr;
+  const bool use_watch = use_texture_watch_;
   bool needs_upload = !entry->uploaded || entry->invalidated;
   bool hash_changed = false;
   bool dirty_from_watch = false;
@@ -2821,7 +2813,6 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
       entry->last_validated_frame = current_frame_;
       entry->uploaded = true;
       entry->invalidated = false;
-      std::lock_guard stats_lock(stats_mutex_);
       ++total_cache_hits_;
       ++total_identical_skips_;
     } else {
@@ -2838,6 +2829,14 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
             entry->guest_layout.mips_total_extent_bytes, detected_dirty_pages,
             detected_dirty_first_off);
       }
+      if (entry->scale_x > 1u || entry->scale_y > 1u) {
+        entry = FindOrCreateEntry(key, {1u, 1u}, /*exact_scale=*/true);
+        if (!entry) {
+          std::lock_guard stats_lock(stats_mutex_);
+          ++total_upload_failures_;
+          return out;
+        }
+      }
       const auto upload_t0 = std::chrono::steady_clock::now();
       const bool upload_ok = UploadTextureData(*entry, external_cmd, external_submission);
       stat_upload_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2845,7 +2844,6 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
                                       .count());
       ++stat_uploads_;
       if (!upload_ok) {
-        std::lock_guard stats_lock(stats_mutex_);
         ++total_upload_failures_;
         return out;
       }
@@ -2861,14 +2859,12 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
       entry->invalidated = false;
       entry->resolved_rb_swapped = false;
 
-      std::lock_guard stats_lock(stats_mutex_);
       ++uploads_by_format_[uint32_t(key.format) & 0x3Fu];
       if (hash_changed) {
         ++total_reuploads_hash_changed_;
       }
     }
   } else {
-    std::lock_guard stats_lock(stats_mutex_);
     ++total_cache_hits_;
   }
 
@@ -2903,10 +2899,14 @@ TextureHandle TextureManager::ResolveFetchConstant(const xenos::xe_gpu_texture_f
   out.host_format_signed = entry->format_signed;
   out.host_swizzle = host_swizzle;
   out.swizzled_signs = swizzled_signs;
-  out.width = key.GetWidth();
-  out.height = key.GetHeight();
+  out.width = entry->host_width;
+  out.height = entry->host_height;
+  out.scale_x = entry->scale_x;
+  out.scale_y = entry->scale_y;
   out.depth_or_layers = key.GetDepthOrArraySize();
   out.mip_levels = key.mip_max_level + 1u;
+  out.mip_min_level = mip_min_level;
+  out.mip_max_level = uint8_t(key.mip_max_level);
   out.dimension = key.dimension;
   out.guest_format = key.format;
   out.tiled = key.tiled != 0;
@@ -3103,8 +3103,8 @@ bool TextureManager::DumpTextureMip0ToPng(TextureEntry& entry, uint32_t host_swi
   const TextureKey& key = entry.key;
   const VkFormat vk_fmt = entry.image_format;
 
-  const uint32_t w = key.GetWidth();
-  const uint32_t h = key.GetHeight();
+  const uint32_t w = entry.host_width;
+  const uint32_t h = entry.host_height;
   size_t copy_bytes = 0;
   if (!ReadbackEntryLevel(entry, 0, 0, 0, w, h, copy_bytes)) {
     return false;
@@ -3242,10 +3242,6 @@ void TextureManager::MarkGpuResident(uint32_t phys_base, bool is_gpu_resident) {
 
 namespace {
 
-constexpr RtScale GetResolvedTextureScale(const TextureKey& /*key*/) noexcept {
-  return {1u, 1u};
-}
-
 void ExtractFetchExtent(const xenos::xe_gpu_texture_fetch_t& fetch, uint32_t& w_out,
                         uint32_t& h_out) noexcept {
   switch (fetch.dimension) {
@@ -3303,6 +3299,19 @@ uint32_t HostFormatTexelBytes(VkFormat format) {
 }
 
 }  // namespace
+
+RtScale TextureManager::GetResolvedTextureScale(const TextureKey& key) const noexcept {
+  if (resolution_scale_ <= 1u) {
+    return {1u, 1u};
+  }
+  if (key.dimension != xenos::DataDimension::k2DOrStacked || key.GetDepthOrArraySize() != 1u) {
+    return {1u, 1u};
+  }
+  if (!IsScreenProportionalSize(key.GetWidth(), key.GetHeight())) {
+    return {1u, 1u};
+  }
+  return {resolution_scale_, resolution_scale_};
+}
 
 bool TextureManager::IsGpuResident(const xenos::xe_gpu_texture_fetch_t& fetch) const {
   TextureKey key;
@@ -3402,7 +3411,8 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
     return fail(ResolveFailureReason::kInvalidDestFetch, raw_dst_fmt, VK_FORMAT_UNDEFINED, fetch_w,
                 fetch_h);
   }
-  TextureEntry* entry = FindOrCreateEntry(key);
+  const RtScale dst_scale = GetResolvedTextureScale(key);
+  TextureEntry* entry = FindOrCreateEntry(key, dst_scale, /*exact_scale=*/true);
   if (!entry) {
     const auto& host_pair = GetHostFormatPair(key);
     return fail(ResolveFailureReason::kDestCreateFailed, uint32_t(key.format),
@@ -3471,7 +3481,6 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
       blit_filter = VK_FILTER_LINEAR;
     }
   }
-  const RtScale dst_scale = GetResolvedTextureScale(key);
   const uint32_t host_mip_w = std::max((dst_w * dst_scale.x) >> req.level, 1u);
   const uint32_t host_mip_h = std::max((dst_h * dst_scale.y) >> req.level, 1u);
   HostRect2D host_dst = ScaleGuestRectToHost(
@@ -3479,6 +3488,23 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
       req.guest_dst_y + int32_t(copy_guest_h), guest_mip_w, guest_mip_h, dst_scale);
   host_dst.width = std::min(host_dst.width, host_mip_w - uint32_t(host_dst.x));
   host_dst.height = std::min(host_dst.height, host_mip_h - uint32_t(host_dst.y));
+  // Non-power-of-two mip rounding (e.g. 280x146 luminance pyramid mips 2, 4, 5, 8):
+  // (guest_mip * S) can differ by 1-2 texels from Vulkan's ((guest_base * S) >> level).
+  // For full-mip resolves into a scaled texture, fill the full host mip via linear blit.
+  const bool full_mip_resolve =
+      req.level > 0u && req.guest_dst_x == 0 && req.guest_dst_y == 0 &&
+      copy_guest_w == guest_mip_w && copy_guest_h == guest_mip_h &&
+      (dst_scale.x > 1u || dst_scale.y > 1u);
+  if (full_mip_resolve) {
+    host_dst.x = 0;
+    host_dst.y = 0;
+    host_dst.width = host_mip_w;
+    host_dst.height = host_mip_h;
+    if (!alias_downsample &&
+        (host_src.width != host_dst.width || host_src.height != host_dst.height)) {
+      blit_filter = VK_FILTER_LINEAR;
+    }
+  }
   if (!host_src.width || !host_src.height || !host_dst.width || !host_dst.height) {
     return fail(ResolveFailureReason::kDestRectOutOfBounds, uint32_t(key.format), dst_format,
                 dst_w, dst_h);

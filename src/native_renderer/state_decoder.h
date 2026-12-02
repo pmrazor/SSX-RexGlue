@@ -60,8 +60,10 @@ class StateDecoder {
   rex::graphics::RegisterFile& regs() { return *regs_; }
   const rex::graphics::RegisterFile& regs() const { return *regs_; }
 
-  // Copies all shadow blocks (RB/PA/VGT/SQ/fetch/bool-loop/UCP) into regs().
+  // Copies shadow blocks (RB/PA/VGT/SQ/fetch/bool-loop/UCP) into host storage.
   void Load(uint8_t* base, uint32_t dev);
+  // Lightweight subset needed only by ClearF / Resolve (RB + window/scissor/depth/color info).
+  void LoadRenderTargetInfo(uint8_t* base, uint32_t dev);
 
   // Values the guest computes inside the suppressed draw call itself.
   void SetDrawRegisters(rex::graphics::xenos::PrimitiveType prim, bool index_32bit,
@@ -85,6 +87,9 @@ class StateDecoder {
     bool primitive_line = false;
     int32_t vertex_base_index = 0;
     uint32_t used_texture_mask = 0;
+    uint32_t textures_resolution_scaled = 0;
+    uint32_t draw_scale_x = 1;
+    uint32_t draw_scale_y = 1;
     std::array<uint8_t, 32> texture_swizzled_signs{};
     std::array<uint16_t, 32> texture_host_swizzles{};
     bool image_view_format_swizzle = true;

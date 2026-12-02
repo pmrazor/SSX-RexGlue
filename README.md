@@ -130,6 +130,8 @@ An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it)
 | Option | Effect |
 |---|---|
 | `--ssx_renderer=xenos\|native` | Renderer backend: `xenos` (default GPU emulation plugin) or `native` (experimental Vulkan D3D9 HLE renderer, M1) |
+| `--ssx_resolution=720p\|1080p\|1440p\|2160p` | In `--ssx_renderer=native` mode, output resolution preset (default `720p`): `720p` = 1x (1280x720), `1440p` = 2x (2560x1440), `2160p` = 3x (3840x2160), `1080p` = render at 2x (2560x1440) and downscale to 1920x1080 for presentation (supersampling); overridden when `--ssx_resolution_scale` is explicitly set |
+| `--ssx_resolution_scale=1\|2\|3` | In `--ssx_renderer=native` mode, integer internal resolution scale (`1`, `2`, `3`; default `1`). When explicitly set, takes precedence over `--ssx_resolution` |
 | `--ssx_native_anisotropic_override=N` | In `--ssx_renderer=native` mode, forced anisotropic filtering for mipmapped bilinear/trilinear textures, matching the SDK's `anisotropic_override` used by the xenos renderer (`-1` = game setting, `0` = off, `1`..`5` = 1x..16x; default `3` = 4x like xenos) |
 | `--ssx_native_draws=false` | In `--ssx_renderer=native` mode, skip recording guest draws and clears (M0 clear-only fallback) |
 | `--ssx_render_fps=N` | Game render loop rate (game default 60, `0` = uncapped) |

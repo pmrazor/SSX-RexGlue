@@ -199,6 +199,10 @@ class ShaderManager {
   void OnCreateVertexDeclaration(uint8_t* base, uint32_t elems_addr, uint32_t vdecl_obj_addr);
   void OnResourceReleased(uint32_t res_addr);
 
+  uint64_t registry_generation() const noexcept {
+    return registry_generation_.load(std::memory_order_acquire);
+  }
+
   // Native draw-path shader lookup & SPIR-V translation API.
   TranslatedShader GetVertexShader(
       uint8_t* base, uint32_t dev,
@@ -212,7 +216,8 @@ class ShaderManager {
   bool ResolveDrawShaders(uint8_t* base, uint32_t dev,
                           rex::graphics::xenos::PrimitiveType prim_type,
                           std::optional<uint8_t> override_stream0_dword_stride,
-                          TranslatedShader& out_vs, TranslatedShader& out_ps);
+                          TranslatedShader& out_vs, TranslatedShader& out_ps,
+                          uint32_t draw_scale_x = 1, uint32_t draw_scale_y = 1);
 
   // Pre-M1 SPIR-V shader translation smoke test (--ssx_native_shader_test).
   void OnCreateShaderForTest(bool is_pixel, uint8_t* base, uint32_t func_addr);
@@ -251,6 +256,8 @@ class ShaderManager {
   struct ShaderCacheKey {
     uint64_t ucode_hash = 0;
     rex::graphics::xenos::ShaderType type = rex::graphics::xenos::ShaderType::kVertex;
+    uint8_t scale_x = 1;
+    uint8_t scale_y = 1;
     bool operator==(const ShaderCacheKey&) const noexcept = default;
   };
 
@@ -264,6 +271,7 @@ class ShaderManager {
   };
 
   void EnsureTranslatorLocked();
+  rex::graphics::SpirvShaderTranslator& GetTranslatorLocked(uint32_t scale_x, uint32_t scale_y);
   uint32_t InternPsInterpSignatureLocked(uint32_t interp_hdr20,
                                          std::span<const uint32_t> ps_in_table);
   std::shared_ptr<GuestVertexShader> GetOrRegisterVsLocked(uint8_t* base, uint32_t vs_addr,
@@ -278,8 +286,11 @@ class ShaderManager {
       bool force_interp_strip);
   CachedSpirvEntry* GetOrAnalyzeShaderLocked(rex::graphics::xenos::ShaderType type,
                                              uint64_t ucode_hash,
-                                             std::span<const uint32_t> words_host);
-  std::span<const uint32_t> GetOrTranslateSpirvLocked(CachedSpirvEntry& entry, uint64_t mod_value);
+                                             std::span<const uint32_t> words_host,
+                                             uint32_t scale_x = 1, uint32_t scale_y = 1);
+  std::span<const uint32_t> GetOrTranslateSpirvLocked(
+      CachedSpirvEntry& entry, uint64_t mod_value,
+      rex::graphics::SpirvShaderTranslator& translator);
 
   void VerifyPatchedBytesLocked(const char* path, uint8_t* base, uint32_t dev,
                                 const GuestVertexShader& vs, uint8_t slot,
@@ -289,10 +300,12 @@ class ShaderManager {
                                 uint32_t guest_ucode_addr, std::optional<uint32_t> guest_sq_prog);
 
   mutable std::mutex mutex_;
+  std::atomic<uint64_t> registry_generation_{1};
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   uint32_t scale_x_ = 1;
   uint32_t scale_y_ = 1;
-  std::unique_ptr<rex::graphics::SpirvShaderTranslator> translator_;
+  std::unique_ptr<rex::graphics::SpirvShaderTranslator> translator_1x_;
+  std::unique_ptr<rex::graphics::SpirvShaderTranslator> translator_scaled_;
   std::unique_ptr<rex::ui::vulkan::SpirvToolsContext> spirv_tools_;
   bool spirv_tools_ok_ = false;
 

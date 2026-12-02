@@ -1,9 +1,10 @@
-// ssx - Native Vulkan pipeline cache (Milestone M1 part C).
+// ssx - Native Vulkan pipeline cache (M4: compact 24B PipelineKey, uint32 SamplerKey, fast caches).
 
 #include "native_renderer/pipeline_cache.h"
 
 #include <array>
 
+#include <rex/assert.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/logging.h>
 #include <rex/ui/vulkan/util.h>
@@ -21,6 +22,18 @@ bool PipelineCache::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devic
   shared_memory_binding_count_ = shared_memory_binding_count;
   const auto& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
+
+  modules_by_id_.assign(1u, VK_NULL_HANDLE);
+  layouts_by_id_.assign(1u, VK_NULL_HANDLE);
+  next_layout_id_ = 1u;
+  last_pipeline_ = VK_NULL_HANDLE;
+  fast_pipelines_.fill({});
+  for (auto& s : fast_samplers_) {
+    s = FastSamplerSlot{};
+  }
+  for (auto& l : fast_layouts_) {
+    l = FastLayoutSlot{};
+  }
 
   VkDescriptorSetLayoutCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -82,20 +95,31 @@ void PipelineCache::Shutdown() {
     dfn.vkDestroySampler(device, s, nullptr);
   }
   samplers_.clear();
-  for (auto& [k, m] : shader_modules_) {
-    if (m != VK_NULL_HANDLE) {
-      dfn.vkDestroyShaderModule(device, m, nullptr);
+  for (size_t i = 1; i < modules_by_id_.size(); ++i) {
+    if (modules_by_id_[i] != VK_NULL_HANDLE) {
+      dfn.vkDestroyShaderModule(device, modules_by_id_[i], nullptr);
     }
   }
-  shader_modules_.clear();
+  modules_by_id_.clear();
+  shader_module_ids_.clear();
   for (auto& [k, l] : pipeline_layouts_) {
     dfn.vkDestroyPipelineLayout(device, l.layout, nullptr);
   }
   pipeline_layouts_.clear();
+  layouts_by_id_.clear();
+  next_layout_id_ = 1u;
   for (auto& [k, l] : texture_set_layouts_) {
     dfn.vkDestroyDescriptorSetLayout(device, l, nullptr);
   }
   texture_set_layouts_.clear();
+  last_pipeline_ = VK_NULL_HANDLE;
+  fast_pipelines_.fill({});
+  for (auto& s : fast_samplers_) {
+    s = FastSamplerSlot{};
+  }
+  for (auto& l : fast_layouts_) {
+    l = FastLayoutSlot{};
+  }
   rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
                                               constants_layout_);
   rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
@@ -145,8 +169,16 @@ const PipelineLayoutEntry* PipelineCache::GetPipelineLayout(uint32_t textures_ve
                                                             uint32_t samplers_pixel) {
   const uint64_t key = (uint64_t(textures_vertex) << 48) | (uint64_t(samplers_vertex) << 32) |
                        (uint64_t(textures_pixel) << 16) | uint64_t(samplers_pixel);
+  const uint32_t fast_idx =
+      uint32_t(((key ^ (key >> 32)) * 0x9E3779B97F4A7C15ull) >> 58) & (kFastLayoutCacheSize - 1u);
+  FastLayoutSlot& fast = fast_layouts_[fast_idx];
+  if (fast.entry && fast.key == key) {
+    return fast.entry;
+  }
   if (auto it = pipeline_layouts_.find(key); it != pipeline_layouts_.end()) {
-    return &it->second;
+    fast.key = key;
+    fast.entry = &it->second;
+    return fast.entry;
   }
   PipelineLayoutEntry entry;
   entry.textures_vertex = GetTextureSetLayout(true, textures_vertex, samplers_vertex);
@@ -168,30 +200,104 @@ const PipelineLayoutEntry* PipelineCache::GetPipelineLayout(uint32_t textures_ve
     REXLOG_ERROR("PipelineCache: vkCreatePipelineLayout failed");
     return nullptr;
   }
+  assert_true(next_layout_id_ < UINT16_MAX);
+  entry.id = next_layout_id_++;
+  if (layouts_by_id_.size() <= entry.id) {
+    layouts_by_id_.resize(size_t(entry.id) + 1u, VK_NULL_HANDLE);
+  }
+  layouts_by_id_[entry.id] = entry.layout;
   auto [it, _] = pipeline_layouts_.emplace(key, entry);
-  return &it->second;
+  fast.key = key;
+  fast.entry = &it->second;
+  return fast.entry;
 }
 
-VkShaderModule PipelineCache::GetShaderModule(std::span<const uint32_t> spirv) {
+uint16_t PipelineCache::GetShaderModuleId(std::span<const uint32_t> spirv) {
   if (spirv.empty()) {
-    return VK_NULL_HANDLE;
+    return 0u;
   }
-  if (auto it = shader_modules_.find(spirv.data()); it != shader_modules_.end()) {
+  if (auto it = shader_module_ids_.find(spirv.data()); it != shader_module_ids_.end()) {
     return it->second;
   }
   VkShaderModule module = rex::ui::vulkan::util::CreateShaderModule(
       vulkan_device_, spirv.data(), spirv.size_bytes());
   if (module == VK_NULL_HANDLE) {
     REXLOG_ERROR("PipelineCache: vkCreateShaderModule failed ({} words)", spirv.size());
+    return 0u;
   }
-  shader_modules_.emplace(spirv.data(), module);
-  return module;
+  assert_true(modules_by_id_.size() < UINT16_MAX);
+  const uint16_t id = uint16_t(modules_by_id_.size());
+  modules_by_id_.push_back(module);
+  shader_module_ids_.emplace(spirv.data(), id);
+  return id;
+}
+
+VkShaderModule PipelineCache::GetShaderModule(std::span<const uint32_t> spirv) {
+  const uint16_t id = GetShaderModuleId(spirv);
+  return id < modules_by_id_.size() ? modules_by_id_[id] : VK_NULL_HANDLE;
 }
 
 VkPipeline PipelineCache::GetPipeline(const PipelineKey& key) {
+  if (last_pipeline_ != VK_NULL_HANDLE && key == last_pipeline_key_) {
+    return last_pipeline_;
+  }
+  const uint32_t fast_idx = uint32_t(key.Hash()) & (kFastPipelineCacheSize - 1u);
+  FastPipelineSlot& fast = fast_pipelines_[fast_idx];
+  if (fast.pipeline != VK_NULL_HANDLE && fast.key == key) {
+    last_pipeline_key_ = key;
+    last_pipeline_ = fast.pipeline;
+    return fast.pipeline;
+  }
   if (auto it = pipelines_.find(key); it != pipelines_.end()) {
+    if (it->second != VK_NULL_HANDLE) {
+      fast.key = key;
+      fast.pipeline = it->second;
+      last_pipeline_key_ = key;
+      last_pipeline_ = it->second;
+    }
     return it->second;
   }
+
+  const uint16_t vs_id = uint16_t(key.w0 & 0xFFFFu);
+  const uint16_t ps_id = uint16_t((key.w0 >> 16) & 0xFFFFu);
+  const uint16_t layout_id = uint16_t((key.w0 >> 32) & 0xFFFFu);
+  const uint32_t topology = uint32_t((key.w0 >> 48) & 0xFu);
+  const bool primitive_restart = ((key.w0 >> 52) & 1u) != 0u;
+  const uint32_t polygon_mode = uint32_t((key.w0 >> 53) & 3u);
+  const uint32_t cull_mode = uint32_t((key.w0 >> 55) & 3u);
+  const bool front_face_cw = ((key.w0 >> 57) & 1u) != 0u;
+  const bool depth_clamp = ((key.w0 >> 58) & 1u) != 0u;
+  const bool rasterizer_discard = ((key.w0 >> 59) & 1u) != 0u;
+  const bool depth_test = ((key.w0 >> 60) & 1u) != 0u;
+  const bool depth_write = ((key.w0 >> 61) & 1u) != 0u;
+  const bool stencil_test = ((key.w0 >> 62) & 1u) != 0u;
+  const bool blend_enable = ((key.w0 >> 63) & 1u) != 0u;
+
+  const uint32_t depth_compare = uint32_t(key.w1 & 7u);
+  const uint32_t stencil_front[4] = {
+      uint32_t((key.w1 >> 3) & 7u), uint32_t((key.w1 >> 6) & 7u),
+      uint32_t((key.w1 >> 9) & 7u), uint32_t((key.w1 >> 12) & 7u),
+  };
+  const uint32_t stencil_back[4] = {
+      uint32_t((key.w1 >> 15) & 7u), uint32_t((key.w1 >> 18) & 7u),
+      uint32_t((key.w1 >> 21) & 7u), uint32_t((key.w1 >> 24) & 7u),
+  };
+  const uint32_t blend_params[6] = {
+      uint32_t((key.w1 >> 27) & 0x1Fu), uint32_t((key.w1 >> 32) & 0x1Fu),
+      uint32_t((key.w1 >> 37) & 7u),    uint32_t((key.w1 >> 40) & 0x1Fu),
+      uint32_t((key.w1 >> 45) & 0x1Fu), uint32_t((key.w1 >> 50) & 7u),
+  };
+  const uint32_t color_write_mask = uint32_t((key.w1 >> 53) & 0xFu);
+  const uint32_t samples = uint32_t((key.w1 >> 57) & 0xFu);
+
+  const VkFormat color_format = VkFormat(key.w2 & 0x3FFu);
+  const VkFormat depth_format = VkFormat((key.w2 >> 10) & 0x3FFu);
+
+  const VkShaderModule vs_mod = vs_id < modules_by_id_.size() ? modules_by_id_[vs_id] : VK_NULL_HANDLE;
+  const VkShaderModule ps_mod = ps_id < modules_by_id_.size() ? modules_by_id_[ps_id] : VK_NULL_HANDLE;
+  const VkPipelineLayout pipe_layout =
+      layout_id < layouts_by_id_.size() ? layouts_by_id_[layout_id] : VK_NULL_HANDLE;
+
   const auto& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
 
@@ -199,13 +305,13 @@ VkPipeline PipelineCache::GetPipeline(const PipelineKey& key) {
   uint32_t stage_count = 0;
   stages[stage_count].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[stage_count].stage = VK_SHADER_STAGE_VERTEX_BIT;
-  stages[stage_count].module = VkShaderModule(key.vertex_module);
+  stages[stage_count].module = vs_mod;
   stages[stage_count].pName = "main";
   ++stage_count;
-  if (key.fragment_module && !key.rasterizer_discard) {
+  if (ps_mod != VK_NULL_HANDLE && !rasterizer_discard) {
     stages[stage_count].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[stage_count].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[stage_count].module = VkShaderModule(key.fragment_module);
+    stages[stage_count].module = ps_mod;
     stages[stage_count].pName = "main";
     ++stage_count;
   }
@@ -215,8 +321,8 @@ VkPipeline PipelineCache::GetPipeline(const PipelineKey& key) {
 
   VkPipelineInputAssemblyStateCreateInfo input_assembly{};
   input_assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-  input_assembly.topology = VkPrimitiveTopology(key.topology);
-  input_assembly.primitiveRestartEnable = key.primitive_restart ? VK_TRUE : VK_FALSE;
+  input_assembly.topology = VkPrimitiveTopology(topology);
+  input_assembly.primitiveRestartEnable = primitive_restart ? VK_TRUE : VK_FALSE;
 
   VkPipelineViewportStateCreateInfo viewport_state{};
   viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -225,47 +331,47 @@ VkPipeline PipelineCache::GetPipeline(const PipelineKey& key) {
 
   VkPipelineRasterizationStateCreateInfo raster{};
   raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-  raster.depthClampEnable = key.depth_clamp ? VK_TRUE : VK_FALSE;
-  raster.rasterizerDiscardEnable = key.rasterizer_discard ? VK_TRUE : VK_FALSE;
-  raster.polygonMode = VkPolygonMode(key.polygon_mode);
-  raster.cullMode = VkCullModeFlags(key.cull_mode);
-  raster.frontFace = key.front_face_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-  raster.depthBiasEnable = key.depth_format ? VK_TRUE : VK_FALSE;
+  raster.depthClampEnable = depth_clamp ? VK_TRUE : VK_FALSE;
+  raster.rasterizerDiscardEnable = rasterizer_discard ? VK_TRUE : VK_FALSE;
+  raster.polygonMode = VkPolygonMode(polygon_mode);
+  raster.cullMode = VkCullModeFlags(cull_mode);
+  raster.frontFace = front_face_cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+  raster.depthBiasEnable = depth_format != VK_FORMAT_UNDEFINED ? VK_TRUE : VK_FALSE;
   raster.lineWidth = 1.0f;
 
   VkPipelineMultisampleStateCreateInfo multisample{};
   multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-  multisample.rasterizationSamples = VkSampleCountFlagBits(key.samples);
+  multisample.rasterizationSamples = VkSampleCountFlagBits(samples);
 
   VkPipelineDepthStencilStateCreateInfo depth_stencil{};
   depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-  depth_stencil.depthTestEnable = key.depth_test ? VK_TRUE : VK_FALSE;
-  depth_stencil.depthWriteEnable = key.depth_write ? VK_TRUE : VK_FALSE;
-  depth_stencil.depthCompareOp = VkCompareOp(key.depth_compare);
-  depth_stencil.stencilTestEnable = key.stencil_test ? VK_TRUE : VK_FALSE;
-  depth_stencil.front.failOp = VkStencilOp(key.stencil_front[0]);
-  depth_stencil.front.passOp = VkStencilOp(key.stencil_front[1]);
-  depth_stencil.front.depthFailOp = VkStencilOp(key.stencil_front[2]);
-  depth_stencil.front.compareOp = VkCompareOp(key.stencil_front[3]);
-  depth_stencil.back.failOp = VkStencilOp(key.stencil_back[0]);
-  depth_stencil.back.passOp = VkStencilOp(key.stencil_back[1]);
-  depth_stencil.back.depthFailOp = VkStencilOp(key.stencil_back[2]);
-  depth_stencil.back.compareOp = VkCompareOp(key.stencil_back[3]);
+  depth_stencil.depthTestEnable = depth_test ? VK_TRUE : VK_FALSE;
+  depth_stencil.depthWriteEnable = depth_write ? VK_TRUE : VK_FALSE;
+  depth_stencil.depthCompareOp = VkCompareOp(depth_compare);
+  depth_stencil.stencilTestEnable = stencil_test ? VK_TRUE : VK_FALSE;
+  depth_stencil.front.failOp = VkStencilOp(stencil_front[0]);
+  depth_stencil.front.passOp = VkStencilOp(stencil_front[1]);
+  depth_stencil.front.depthFailOp = VkStencilOp(stencil_front[2]);
+  depth_stencil.front.compareOp = VkCompareOp(stencil_front[3]);
+  depth_stencil.back.failOp = VkStencilOp(stencil_back[0]);
+  depth_stencil.back.passOp = VkStencilOp(stencil_back[1]);
+  depth_stencil.back.depthFailOp = VkStencilOp(stencil_back[2]);
+  depth_stencil.back.compareOp = VkCompareOp(stencil_back[3]);
   depth_stencil.maxDepthBounds = 1.0f;
 
   VkPipelineColorBlendAttachmentState blend_attachment{};
-  blend_attachment.blendEnable = key.blend_enable ? VK_TRUE : VK_FALSE;
-  blend_attachment.srcColorBlendFactor = VkBlendFactor(key.blend[0]);
-  blend_attachment.dstColorBlendFactor = VkBlendFactor(key.blend[1]);
-  blend_attachment.colorBlendOp = VkBlendOp(key.blend[2]);
-  blend_attachment.srcAlphaBlendFactor = VkBlendFactor(key.blend[3]);
-  blend_attachment.dstAlphaBlendFactor = VkBlendFactor(key.blend[4]);
-  blend_attachment.alphaBlendOp = VkBlendOp(key.blend[5]);
-  blend_attachment.colorWriteMask = key.color_write_mask;
+  blend_attachment.blendEnable = blend_enable ? VK_TRUE : VK_FALSE;
+  blend_attachment.srcColorBlendFactor = VkBlendFactor(blend_params[0]);
+  blend_attachment.dstColorBlendFactor = VkBlendFactor(blend_params[1]);
+  blend_attachment.colorBlendOp = VkBlendOp(blend_params[2]);
+  blend_attachment.srcAlphaBlendFactor = VkBlendFactor(blend_params[3]);
+  blend_attachment.dstAlphaBlendFactor = VkBlendFactor(blend_params[4]);
+  blend_attachment.alphaBlendOp = VkBlendOp(blend_params[5]);
+  blend_attachment.colorWriteMask = color_write_mask;
 
   VkPipelineColorBlendStateCreateInfo blend{};
   blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-  blend.attachmentCount = key.color_format ? 1u : 0u;
+  blend.attachmentCount = color_format != VK_FORMAT_UNDEFINED ? 1u : 0u;
   blend.pAttachments = &blend_attachment;
 
   static const VkDynamicState kDynamicStates[] = {
@@ -279,13 +385,12 @@ VkPipeline PipelineCache::GetPipeline(const PipelineKey& key) {
   dynamic.dynamicStateCount = uint32_t(std::size(kDynamicStates));
   dynamic.pDynamicStates = kDynamicStates;
 
-  const VkFormat color_format = VkFormat(key.color_format);
   VkPipelineRenderingCreateInfo rendering{};
   rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-  rendering.colorAttachmentCount = key.color_format ? 1u : 0u;
+  rendering.colorAttachmentCount = color_format != VK_FORMAT_UNDEFINED ? 1u : 0u;
   rendering.pColorAttachmentFormats = &color_format;
-  rendering.depthAttachmentFormat = VkFormat(key.depth_format);
-  rendering.stencilAttachmentFormat = VkFormat(key.depth_format);
+  rendering.depthAttachmentFormat = depth_format;
+  rendering.stencilAttachmentFormat = depth_format;
 
   VkGraphicsPipelineCreateInfo pipeline_info{};
   pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -300,7 +405,7 @@ VkPipeline PipelineCache::GetPipeline(const PipelineKey& key) {
   pipeline_info.pDepthStencilState = &depth_stencil;
   pipeline_info.pColorBlendState = &blend;
   pipeline_info.pDynamicState = &dynamic;
-  pipeline_info.layout = VkPipelineLayout(key.layout);
+  pipeline_info.layout = pipe_layout;
   pipeline_info.renderPass = VK_NULL_HANDLE;
 
   VkPipeline pipeline = VK_NULL_HANDLE;
@@ -312,13 +417,38 @@ VkPipeline PipelineCache::GetPipeline(const PipelineKey& key) {
     pipeline = VK_NULL_HANDLE;
   }
   pipelines_.emplace(key, pipeline);
+  if (pipeline != VK_NULL_HANDLE) {
+    fast.key = key;
+    fast.pipeline = pipeline;
+    last_pipeline_key_ = key;
+    last_pipeline_ = pipeline;
+  }
   return pipeline;
 }
 
-VkSampler PipelineCache::GetSampler(const SamplerKey& key) {
+VkSampler PipelineCache::GetSampler(SamplerKey key) {
+  const uint32_t fast_idx = ((key * 0x9E3779B1u) >> 24) & (kFastSamplerCacheSize - 1u);
+  FastSamplerSlot& fast = fast_samplers_[fast_idx];
+  if (fast.sampler != VK_NULL_HANDLE && fast.key == key) {
+    return fast.sampler;
+  }
   if (auto it = samplers_.find(key); it != samplers_.end()) {
+    fast.key = key;
+    fast.sampler = it->second;
     return it->second;
   }
+
+  const uint32_t clamp_x = key & 7u;
+  const uint32_t clamp_y = (key >> 3) & 7u;
+  const uint32_t clamp_z = (key >> 6) & 7u;
+  const uint32_t border_color = (key >> 9) & 3u;
+  const bool mag_linear = ((key >> 11) & 1u) != 0u;
+  const bool min_linear = ((key >> 12) & 1u) != 0u;
+  const bool mip_linear = ((key >> 13) & 1u) != 0u;
+  const bool mip_base_map = ((key >> 14) & 1u) != 0u;
+  const uint32_t mip_min_level = (key >> 15) & 0xFu;
+  const uint32_t aniso = (key >> 19) & 7u;
+
   static const VkSamplerAddressMode kAddressModeMap[] = {
       VK_SAMPLER_ADDRESS_MODE_REPEAT,
       VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
@@ -331,23 +461,23 @@ VkSampler PipelineCache::GetSampler(const SamplerKey& key) {
   };
   VkSamplerCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-  info.magFilter = key.mag_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-  info.minFilter = key.min_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-  info.mipmapMode = key.mip_linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-  info.addressModeU = kAddressModeMap[key.clamp_x & 7];
-  info.addressModeV = kAddressModeMap[key.clamp_y & 7];
-  info.addressModeW = kAddressModeMap[key.clamp_z & 7];
-  if (key.aniso > uint32_t(xenos::AnisoFilter::kMax_1_1) &&
-      key.aniso != uint32_t(xenos::AnisoFilter::kUseFetchConst) &&
+  info.magFilter = mag_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+  info.minFilter = min_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+  info.mipmapMode = mip_linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+  info.addressModeU = kAddressModeMap[clamp_x];
+  info.addressModeV = kAddressModeMap[clamp_y];
+  info.addressModeW = kAddressModeMap[clamp_z];
+  if (aniso > uint32_t(xenos::AnisoFilter::kMax_1_1) &&
+      aniso != uint32_t(xenos::AnisoFilter::kUseFetchConst) &&
       vulkan_device_->properties().samplerAnisotropy) {
     info.anisotropyEnable = VK_TRUE;
     info.maxAnisotropy = std::min(
-        float(uint32_t(1) << (key.aniso - uint32_t(xenos::AnisoFilter::kMax_1_1))),
+        float(uint32_t(1) << (aniso - uint32_t(xenos::AnisoFilter::kMax_1_1))),
         vulkan_device_->properties().maxSamplerAnisotropy);
   }
-  info.minLod = float(key.mip_min_level);
-  info.maxLod = key.mip_base_map ? info.minLod + 0.25f : VK_LOD_CLAMP_NONE;
-  info.borderColor = key.border_color == uint32_t(xenos::BorderColor::k_ABGR_White)
+  info.minLod = float(mip_min_level);
+  info.maxLod = mip_base_map ? info.minLod + 0.25f : VK_LOD_CLAMP_NONE;
+  info.borderColor = border_color == uint32_t(xenos::BorderColor::k_ABGR_White)
                          ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
                          : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
   VkSampler sampler = VK_NULL_HANDLE;
@@ -357,6 +487,8 @@ VkSampler PipelineCache::GetSampler(const SamplerKey& key) {
     return VK_NULL_HANDLE;
   }
   samplers_.emplace(key, sampler);
+  fast.key = key;
+  fast.sampler = sampler;
   return sampler;
 }
 

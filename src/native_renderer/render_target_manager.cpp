@@ -257,8 +257,10 @@ EdramSurfaceLayout ComputeEdramLayout(const RenderTargetKey& key) noexcept {
 
 RenderTargetManager::~RenderTargetManager() { Shutdown(); }
 
-bool RenderTargetManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device) {
+bool RenderTargetManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device,
+                                     uint32_t resolution_scale) {
   vulkan_device_ = vulkan_device;
+  resolution_scale_ = std::clamp(resolution_scale, 1u, 3u);
   edram_tiles_.fill({});
   alias_pairs_.clear();
   alias_transfers_ = 0;
@@ -518,6 +520,13 @@ VkPipeline RenderTargetManager::GetTransferPipeline(const TransferPipelineKey& k
   return pipeline;
 }
 
+RtScale RenderTargetManager::GetRenderTargetScale(const RenderTargetKey& key) const noexcept {
+  if (resolution_scale_ <= 1u || !IsScreenProportionalSize(key.width, key.height)) {
+    return {1u, 1u};
+  }
+  return {resolution_scale_, resolution_scale_};
+}
+
 RenderTarget* RenderTargetManager::GetOrCreate(const RenderTargetKey& key, VkCommandBuffer cmd) {
   if (auto it = targets_.find(key); it != targets_.end()) {
     return it->second.get();
@@ -619,7 +628,13 @@ RenderTarget* RenderTargetManager::GetOrCreate(const RenderTargetKey& key, VkCom
   }
   TransitionToAttachment(*rt, cmd);
 
-  REXLOG_INFO("RenderTargetManager: created {}", FormatSurfaceDesc(key, rt->edram_layout));
+  if (rt->scale_x > 1u || rt->scale_y > 1u) {
+    REXLOG_INFO("RenderTargetManager: created {} -> host {}x{} ({}x{})",
+                FormatSurfaceDesc(key, rt->edram_layout), rt->width, rt->height, rt->scale_x,
+                rt->scale_y);
+  } else {
+    REXLOG_INFO("RenderTargetManager: created {}", FormatSurfaceDesc(key, rt->edram_layout));
+  }
   RenderTarget* out = rt.get();
   targets_.emplace(key, std::move(rt));
   return out;
@@ -1236,9 +1251,15 @@ void RenderTargetManager::TransitionToTransferSrc(RenderTarget& rt, VkCommandBuf
 }
 
 void RenderTargetManager::LogSummary() const {
-  REXLOG_INFO("RenderTargetManager: {} host render targets", targets_.size());
+  REXLOG_INFO("RenderTargetManager: {} host render targets (resolution_scale={}x)",
+              targets_.size(), resolution_scale_);
   for (const auto& [key, rt] : targets_) {
-    REXLOG_INFO("  {}", FormatSurfaceDesc(key, rt->edram_layout));
+    if (rt->scale_x > 1u || rt->scale_y > 1u) {
+      REXLOG_INFO("  {} -> host {}x{} ({}x{})", FormatSurfaceDesc(key, rt->edram_layout),
+                  rt->width, rt->height, rt->scale_x, rt->scale_y);
+    } else {
+      REXLOG_INFO("  {}", FormatSurfaceDesc(key, rt->edram_layout));
+    }
   }
 }
 

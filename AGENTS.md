@@ -27,7 +27,8 @@
 | `src/native_renderer/native_renderer_draw.cpp` | Native draw (`DrawIndexed`, `DrawAuto`, `DrawUP`), `ClearF`, and `Resolve` command recording via dynamic rendering; caches the recorded pipeline/descriptor-set/dynamic state per render pass and binds the ring index buffer once per submission |
 | `src/native_renderer/perf_stats.h` | Guest-thread cost accounting for `--ssx_native_perf_stats` (`PerfStage`, `PerfLap`, `PerfScope`; all no-ops behind a cached bool when off) |
 | `src/native_renderer/state_decoder.{h,cpp}` | `D3DDevice` big-endian shadow-register decoder into `RegisterFile`, host RT format mapping, and `SystemConstants` builder |
-| `src/native_renderer/buffer_manager.{h,cpp}` | Per-submission ring buffer (`BufferManager`) for vertex streams, converted/expanded index buffers, and constant UBOs. Vertex ranges referenced by a draw are copied into the top of the ring (downwards) and de-duplicated per submission, so a stream only copies the bytes between the smallest and largest index |
+| `src/native_renderer/buffer_manager.{h,cpp}` | Vertex/index/constant upload (`BufferManager`): a persistent static vertex buffer cache and static converted-index-buffer cache (promoted after a buffer is reused on a later frame, invalidated through `PhysicalWriteWatcher`, demoted to the transient path when rewritten often), per-submission transient vertex rings (referenced index range only, de-duplicated) and per-submission UBO / dynamic index rings |
+| `src/native_renderer/physical_write_watcher.h` | Shared guest physical-memory write watch (`PhysicalWriteWatcher`): one invalidation callback, 4 KiB page / 256 KiB block write epochs checked lock-free by the texture and buffer caches |
 | `src/native_renderer/render_target_manager.{h,cpp}` | Host color and depth/stencil EDRAM render target image cache (`RenderTargetManager`; 2048-tile EDRAM range/ownership tracker, one-shot alias pair logging and shutdown summary, host-side color/depth 1x↔MSAA and same-layout format-reinterpretation ownership transfers via `--ssx_native_edram_transfers`, and `FindNewerColorAlias` for 1x→MSAA color resolve blits) |
 | `src/native_renderer/alias_transfer_shaders.h` | Precompiled SPIR-V fullscreen vertex shader and 1x/MSAA color, depth, and stencil-bit fragment shaders for `RenderTargetManager` EDRAM ownership transfers |
 | `src/native_renderer/pipeline_cache.{h,cpp}` | Descriptor set/pipeline layouts, SPIR-V `VkShaderModule`, `VkSampler`, and graphics `VkPipeline` cache |
@@ -77,7 +78,9 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
 
 - Launchers in `scripts/` expect the game folder next to the exe as `game`.
 - Main cvars (full table in README "Options"): `--ssx_renderer=xenos|native`
-  (default `xenos`), `--ssx_render_fps` (default 60,
+  (default `xenos`), `--ssx_resolution=720p|1080p|1440p|2160p` (default `720p`; `1080p` renders at 2x and downscales to 1920x1080),
+  `--ssx_resolution_scale=1|2|3` (default `1`; overrides `--ssx_resolution` when explicitly set),
+  `--ssx_render_fps` (default 60,
   0 = uncapped), `--ssx_present_interval` (guest vblanks per flip),
   `--video_mode_refresh_rate` (240 → 120 fps), `--resolution_scale=2`,
   `--render_target_path_d3d12=rov`, `--gpu_backend=vulkan|d3d12`, `--ssx_show_fps`,

@@ -29,9 +29,18 @@ void StateDecoder::LoadBlock(uint8_t* base, uint32_t dev_offset, uint32_t first_
                              uint32_t count) {
   const auto* src = rex::memory::GuestPtr<const uint32_t*>(base, dev_offset);
   uint32_t* dst = &regs_->values[first_register];
-  for (uint32_t i = 0; i < count; ++i) {
-    dst[i] = rex::memory::load_and_swap<uint32_t>(&src[i]);
-  }
+  rex::memory::copy_and_swap<uint32_t>(dst, src, count);
+}
+
+void StateDecoder::LoadRenderTargetInfo(uint8_t* base, uint32_t dev) {
+  using namespace dev_offsets;
+  LoadBlock(base, dev + kBlock2000, 0x2000, 16);
+  LoadBlock(base, dev + kBlock2000 + 64, 0x2080, 3);
+  LoadBlock(base, dev + kBlock2100, 0x2100, 21);
+  LoadBlock(base, dev + kBlock2200, 0x2200, 12);
+  regs_->values[rex::graphics::XE_GPU_REG_RB_MODECONTROL] =
+      (regs_->values[rex::graphics::XE_GPU_REG_RB_MODECONTROL] & ~uint32_t(7)) |
+      uint32_t(xenos::EdramMode::kColorDepth);
 }
 
 void StateDecoder::Load(uint8_t* base, uint32_t dev) {
@@ -39,16 +48,18 @@ void StateDecoder::Load(uint8_t* base, uint32_t dev) {
   LoadBlock(base, dev + kBlock2000, 0x2000, 16);
   LoadBlock(base, dev + kBlock2000 + 64, 0x2080, 3);
   LoadBlock(base, dev + kBlock2100, 0x2100, 21);
-  LoadBlock(base, dev + kBlock2180, 0x2180, 5);
   LoadBlock(base, dev + kBlock2200, 0x2200, 12);
   LoadBlock(base, dev + kBlock2280, 0x2280, 21);
-  LoadBlock(base, dev + kBlock2300, 0x2300, 38);
+  LoadBlock(base, dev + kBlock2300, 0x2300, 9);
   LoadBlock(base, dev + kBlock2380, 0x2380, 8);
-  LoadBlock(base, dev + kUserClipPlanes, 0x2388, 24);
-  LoadBlock(base, dev + kFetchConstants, 0x4800, 192);
-  LoadBlock(base, dev + kBoolLoopConstants, 0x4900, 40);
-  std::memcpy(fetch_.data(), &regs_->values[0x4800], sizeof(fetch_));
-  std::memcpy(bool_loop_.data(), &regs_->values[0x4900], sizeof(bool_loop_));
+  const auto clip_cntl = regs_->Get<reg::PA_CL_CLIP_CNTL>();
+  if (!clip_cntl.clip_disable && clip_cntl.ucp_ena != 0u) {
+    LoadBlock(base, dev + kUserClipPlanes, 0x2388, 24);
+  }
+  rex::memory::copy_and_swap<uint32_t>(
+      fetch_.data(), rex::memory::GuestPtr<const uint32_t*>(base, dev + kFetchConstants), 192);
+  rex::memory::copy_and_swap<uint32_t>(
+      bool_loop_.data(), rex::memory::GuestPtr<const uint32_t*>(base, dev + kBoolLoopConstants), 40);
   // The guest always renders in color+depth EDRAM mode for draws; resolves are
   // handled through the Resolve hook.
   regs_->values[rex::graphics::XE_GPU_REG_RB_MODECONTROL] =
@@ -189,9 +200,11 @@ void StateDecoder::BuildSystemConstants(const SystemConstantInputs& in,
   out.point_constant_diameter[0] = float(pa_su_point_size.width) * (2.0f / 16.0f);
   out.point_constant_diameter[1] = float(pa_su_point_size.height) * (2.0f / 16.0f);
   out.point_screen_diameter_to_ndc_radius[0] =
-      1.0f / float(std::max(in.viewport.xy_extent[0], uint32_t(1)));
+      float(std::max(in.draw_scale_x, uint32_t(1))) /
+      float(std::max(in.viewport.xy_extent[0], uint32_t(1)));
   out.point_screen_diameter_to_ndc_radius[1] =
-      1.0f / float(std::max(in.viewport.xy_extent[1], uint32_t(1)));
+      float(std::max(in.draw_scale_y, uint32_t(1))) /
+      float(std::max(in.viewport.xy_extent[1], uint32_t(1)));
 
   uint32_t textures_remaining = in.used_texture_mask;
   uint32_t texture_index;
@@ -205,7 +218,7 @@ void StateDecoder::BuildSystemConstants(const SystemConstantInputs& in,
           << (12 * (texture_index & 1));
     }
   }
-  out.textures_resolution_scaled = 0;
+  out.textures_resolution_scaled = in.textures_resolution_scaled;
 
   out.alpha_test_reference = regs.Get<float>(rex::graphics::XE_GPU_REG_RB_ALPHA_REF);
   out.alpha_to_mask = rb_colorcontrol.alpha_to_mask_enable

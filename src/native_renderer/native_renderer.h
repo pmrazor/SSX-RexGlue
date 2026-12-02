@@ -29,6 +29,7 @@
 
 #include "native_renderer/buffer_manager.h"
 #include "native_renderer/perf_stats.h"
+#include "native_renderer/physical_write_watcher.h"
 #include "native_renderer/pipeline_cache.h"
 #include "native_renderer/render_target_manager.h"
 #include "native_renderer/shader_manager.h"
@@ -43,6 +44,8 @@ REXCVAR_DECLARE(std::string, ssx_native_resolve_dump);
 REXCVAR_DECLARE(bool, ssx_native_draws);
 REXCVAR_DECLARE(bool, ssx_native_perf_stats);
 REXCVAR_DECLARE(int32_t, ssx_native_anisotropic_override);
+REXCVAR_DECLARE(int32_t, ssx_resolution_scale);
+REXCVAR_DECLARE(std::string, ssx_resolution);
 
 namespace ssx::native {
 
@@ -134,7 +137,9 @@ class NativeRenderer {
   NativeRenderer& operator=(const NativeRenderer&) = delete;
 
   static constexpr uint32_t kSubmissionSlotCount = 4;
-  static constexpr VkDeviceSize kRingSlotSize = 48ull * 1024ull * 1024ull;
+  static constexpr VkDeviceSize kRingSlotSize = 16ull * 1024ull * 1024ull;
+  static constexpr uint32_t kDrawShaderCacheSize = 512u;
+  static constexpr uint32_t kTexSetCacheSize = 4096u;
 
   struct SubmissionSlot {
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -167,11 +172,95 @@ class NativeRenderer {
 
   // Constant-buffer upload with de-duplication against the previous draw.
   struct ConstantUploadCache {
-    std::vector<uint8_t> last_bytes;
+    std::array<uint8_t, 768> last_bytes{};
+    size_t last_size = 0;
     VkDeviceSize last_offset = 0;
     bool valid = false;
   };
 
+  struct VFetchSpec {
+    uint8_t fetch_constant = 0;
+    bool range_boundable = false;
+    int64_t min_stride_words = 0;
+    int64_t max_stride_words = 0;
+    int64_t min_offset_words = 0;
+    int64_t max_offset_words = 0;
+  };
+
+  struct FloatCopySpan {
+    uint16_t src_reg = 0;
+    uint16_t dst_pos = 0;
+    uint16_t reg_count = 0;
+  };
+
+  struct PackedLiteralOverride {
+    uint16_t dst_pos = 0;
+    std::array<float, 4> value{};
+  };
+
+  struct FloatPackPlan {
+    bool dynamic_addressing = false;
+    uint32_t packed_count = 0;
+    std::array<uint64_t, 4> used_mask{};
+    std::vector<FloatCopySpan> spans;
+    std::vector<PackedLiteralOverride> literals;
+  };
+
+  struct DrawShaderCacheKey {
+    uint64_t registry_gen = 0;
+    uint64_t strides_lo = 0;
+    uint64_t strides_hi = 0;
+    uint32_t vs_addr = 0;
+    uint32_t ps_addr = 0;
+    uint32_t vdecl_addr = 0;
+    uint32_t state_bits = 0;
+
+    bool operator==(const DrawShaderCacheKey& o) const noexcept {
+      return registry_gen == o.registry_gen && strides_lo == o.strides_lo &&
+             strides_hi == o.strides_hi && vs_addr == o.vs_addr && ps_addr == o.ps_addr &&
+             vdecl_addr == o.vdecl_addr && state_bits == o.state_bits;
+    }
+    uint64_t Hash() const noexcept {
+      uint64_t h = registry_gen ^ (strides_lo * 0x9E3779B97F4A7C15ull) ^
+                   (strides_hi * 0xBF58476D1CE4E5B9ull);
+      h ^= (uint64_t(vs_addr) << 32) | uint64_t(ps_addr);
+      h *= 0x94D049BB133111EBull;
+      h ^= (uint64_t(vdecl_addr) << 32) | uint64_t(state_bits);
+      h ^= h >> 30;
+      return h;
+    }
+  };
+
+  struct DrawShaderEntry {
+    DrawShaderCacheKey key{};
+    uint64_t plan_id = 0;
+    bool valid = false;
+    TranslatedShader vs{};
+    TranslatedShader ps{};
+    const PipelineLayoutEntry* layout = nullptr;
+    uint16_t vs_module_id = 0;
+    uint16_t ps_module_id = 0;
+    std::vector<VFetchSpec> vfetch_specs;
+    FloatPackPlan vs_float_plan;
+    FloatPackPlan ps_float_plan;
+  };
+
+  struct FloatBankUploadCache {
+    uint64_t plan_id = 0;
+    uint64_t submission = 0;
+    uint32_t offset = 0;
+    uint32_t byte_size = 0;
+  };
+
+  struct TexSetCacheEntry {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    uint32_t gen = 0;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+  };
+
+  bool UploadConstantLocked(ConstantUploadCache& cache, const void* data, size_t size,
+                            uint32_t& offset_out);
   uint32_t ResolveDeviceAddr(uint8_t* base, uint32_t explicit_dev) const noexcept;
   void WriteGuestFenceStateLocked(uint8_t* base, uint32_t dev) noexcept;
   void RefreshCompletedFencesLocked(uint8_t* base, uint32_t dev);
@@ -189,8 +278,11 @@ class NativeRenderer {
   bool BeginRenderingLocked(RenderTarget* color, bool color_written, AliasOp color_op,
                             RenderTarget* depth, bool depth_written, bool stencil_written);
   void InvalidateConstantCachesLocked();
-  bool UploadConstantLocked(ConstantUploadCache& cache, const void* data, size_t size,
-                            uint32_t& offset_out);
+  void AttachMemoryLocked(rex::memory::Memory* memory);
+  const DrawShaderEntry* ResolveCachedDrawShadersLocked(
+      uint8_t* base, uint32_t dev, rex::graphics::xenos::PrimitiveType prim,
+      std::optional<uint8_t> override_stride, const rex::graphics::RegisterFile& regs,
+      uint32_t draw_scale_x, uint32_t draw_scale_y);
 
   // Draw path.
   // enter_ns: PerfNowNs() before gpu_mutex_ was taken (0 when perf stats are off).
@@ -209,6 +301,7 @@ class NativeRenderer {
   rex::ui::vulkan::VulkanPresenter* presenter_ = nullptr;
   std::unique_ptr<rex::ui::vulkan::VulkanSubmissionTracker> submission_tracker_;
   rex::memory::Memory* memory_ = nullptr;
+  PhysicalWriteWatcher write_watcher_;
   std::unique_ptr<TextureManager> texture_manager_;
   std::unique_ptr<BufferManager> buffer_manager_;
   std::unique_ptr<RenderTargetManager> render_target_manager_;
@@ -216,11 +309,16 @@ class NativeRenderer {
   std::unique_ptr<StateDecoder> state_decoder_;
   bool initialized_ = false;
   bool draws_supported_ = false;
+  int32_t aniso_override_ = 3;
+  uint32_t render_scale_ = 1;
+  uint32_t present_override_w_ = 0;
+  uint32_t present_override_h_ = 0;
 
   std::array<SubmissionSlot, kSubmissionSlotCount> slots_{};
   uint32_t current_slot_ = 0;
   bool cmd_open_ = false;
   uint64_t open_submission_ = 0;
+  uint64_t completed_submission_ = 0;
   VkDescriptorPool persistent_pool_ = VK_NULL_HANDLE;
 
   // Dynamic rendering state.
@@ -232,13 +330,14 @@ class NativeRenderer {
   VkRect2D render_area_{};
 
   // Graphics state recorded since the last vkCmdBeginRendering of a draw pass, so
-  // consecutive draws in one pass skip redundant binds / dynamic state. Invalidated at
-  // every pass begin (EDRAM transfers, clears and resolves record their own state only
-  // outside our passes) and at command buffer begin.
+  // consecutive draws in one pass skip redundant binds / dynamic state.
   struct RecordedDrawState {
     bool valid = false;
+    bool shared_memory_bound = false;
+    bool constants_bound = false;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout textures_vertex_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout textures_pixel_layout = VK_NULL_HANDLE;
     std::array<uint32_t, rex::graphics::SpirvShaderTranslator::kConstantBufferCount>
         dynamic_offsets{};
     std::array<VkDescriptorSet, 2> texture_sets{};
@@ -249,12 +348,18 @@ class NativeRenderer {
     uint32_t stencil[6] = {};  // ref, compare mask, write mask (front, back)
   };
   RecordedDrawState recorded_;
-  // The ring is bound as the index buffer once per command buffer (draws use firstIndex).
-  bool ring_index_buffer_bound_ = false;
-  // Texture descriptor sets written in the open submission, by content hash (set layout +
-  // image views + samplers). Views and samplers live until shutdown, and the transient
-  // pool is reset only when the next submission begins.
-  std::unordered_map<uint64_t, VkDescriptorSet> texture_set_cache_;
+  VkBuffer bound_index_buffer_ = VK_NULL_HANDLE;
+  VkIndexType bound_index_type_ = VK_INDEX_TYPE_MAX_ENUM;
+  std::array<TexSetCacheEntry, kTexSetCacheSize> tex_set_cache_{};
+  uint32_t tex_set_cache_gen_ = 1;
+
+  std::array<DrawShaderEntry, kDrawShaderCacheSize> draw_shader_cache_{};
+  uint64_t next_draw_plan_id_ = 1;
+
+  RenderTargetKey last_color_rt_key_{};
+  RenderTarget* last_color_rt_ = nullptr;
+  RenderTargetKey last_depth_rt_key_{};
+  RenderTarget* last_depth_rt_ = nullptr;
 
   // Null images bound for missing textures.
   NullImage null_2d_array_;
@@ -283,9 +388,11 @@ class NativeRenderer {
   uint64_t next_async_token_ = 1;
   std::unordered_set<uint64_t> pending_async_tokens_;
 
-  std::mutex const_mutex_;
   std::array<std::array<float, 4>, 256> vs_float_consts_{};
   std::array<std::array<float, 4>, 256> ps_float_consts_{};
+  std::array<uint64_t, 4> vs_float_dirty_{};
+  std::array<uint64_t, 4> ps_float_dirty_{};
+  std::array<FloatBankUploadCache, 2> last_float_upload_{};
   std::atomic<uint64_t> inline_vs_const_syncs_{0};
   std::atomic<uint64_t> inline_ps_const_syncs_{0};
 
@@ -321,6 +428,10 @@ class NativeRenderer {
   uint64_t perf_last_ring_bytes_ = 0;
   uint64_t perf_last_dedup_hits_ = 0;
   uint64_t perf_last_write_gen_ = 0;
+  uint64_t perf_last_vb_hits_ = 0;
+  uint64_t perf_last_vb_lookups_ = 0;
+  uint64_t perf_last_ib_hits_ = 0;
+  uint64_t perf_last_ib_lookups_ = 0;
   uint64_t frame_draws_ = 0;
   uint64_t frame_index_ = 0;
   // Draw-log window start (--ssx_native_draw_log_start_seconds); UINT64_MAX until reached.

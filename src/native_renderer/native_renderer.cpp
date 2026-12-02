@@ -49,12 +49,24 @@ REXCVAR_DEFINE_BOOL(ssx_native_perf_stats, false, "SSX",
                     "Native renderer: log guest-thread cost per second (frames, draws, us per "
                     "draw inside the draw hooks with a per-stage breakdown, clears, resolves, "
                     "swap and fence waits).");
+REXCVAR_DEFINE_INT32(ssx_resolution_scale, 1, "SSX",
+                     "Native renderer: integer internal resolution scale (1, 2, or 3). "
+                     "When explicitly set, overrides --ssx_resolution.")
+    .range(1, 3)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_STRING(
+    ssx_resolution, "720p", "SSX",
+    "Native renderer: output resolution preset (720p, 1080p, 1440p, 2160p; "
+    "1080p renders at 2x / 1440p and downscales to 1920x1080). "
+    "Overridden if --ssx_resolution_scale is explicitly set.")
+    .allowed({"720p", "1080p", "1440p", "2160p"})
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace ssx::native {
 
 namespace {
 
-// Precompiled SPIR-V compute shader (Vulkan 1.0, GLSL 450, glslangValidator 11.12):
+// Precompiled SPIR-V compute shader (Vulkan 1.0, GLSL 450, glslangValidator):
 //   layout(local_size_x = 16, local_size_y = 8) in;
 //   layout(set = 0, binding = 0) uniform sampler2DArray src_tex;
 //   layout(set = 0, binding = 1, rgb10_a2) uniform writeonly image2D dst_img;
@@ -64,12 +76,16 @@ namespace {
 //     uvec2 p = gl_GlobalInvocationID.xy;
 //     if (any(greaterThanEqual(p, pc.extent))) return;
 //     vec4 c = pc.fallback_color;
-//     if (all(lessThan(p, pc.src_extent)))
+//     if (pc.src_extent == pc.extent) {
 //       c = vec4(texelFetch(src_tex, ivec3(ivec2(p), 0), 0).rgb, 1.0);
+//     } else if (all(greaterThan(pc.src_extent, uvec2(0)))) {
+//       vec2 uv = (vec2(p) + vec2(0.5)) / vec2(pc.extent);
+//       c = vec4(textureLod(src_tex, vec3(uv, 0.0), 0.0).rgb, 1.0);
+//     }
 //     imageStore(dst_img, ivec2(p), c);
 //   }
 constexpr uint32_t kPresentCs[] = {
-    0x07230203, 0x00010000, 0x0008000b, 0x0000004f, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
+    0x07230203, 0x00010000, 0x0008000b, 0x00000071, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
     0x00000031, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e,
     0x00000000, 0x00000001, 0x0006000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000c,
     0x00060010, 0x00000004, 0x00000011, 0x00000010, 0x00000008, 0x00000001, 0x00030003, 0x00000002,
@@ -79,58 +95,80 @@ constexpr uint32_t kPresentCs[] = {
     0x00000012, 0x00000000, 0x6c6c6166, 0x6b636162, 0x6c6f635f, 0x0000726f, 0x00050006, 0x00000012,
     0x00000001, 0x65747865, 0x0000746e, 0x00060006, 0x00000012, 0x00000002, 0x5f637273, 0x65747865,
     0x0000746e, 0x00030005, 0x00000014, 0x00006370, 0x00030005, 0x00000022, 0x00000063, 0x00040005,
-    0x00000032, 0x5f637273, 0x00786574, 0x00040005, 0x00000046, 0x5f747364, 0x00676d69, 0x00040047,
-    0x0000000c, 0x0000000b, 0x0000001c, 0x00050048, 0x00000012, 0x00000000, 0x00000023, 0x00000000,
-    0x00050048, 0x00000012, 0x00000001, 0x00000023, 0x00000010, 0x00050048, 0x00000012, 0x00000002,
-    0x00000023, 0x00000018, 0x00030047, 0x00000012, 0x00000002, 0x00040047, 0x00000032, 0x00000022,
-    0x00000000, 0x00040047, 0x00000032, 0x00000021, 0x00000000, 0x00040047, 0x00000046, 0x00000022,
-    0x00000000, 0x00040047, 0x00000046, 0x00000021, 0x00000001, 0x00030047, 0x00000046, 0x00000019,
-    0x00040047, 0x0000004e, 0x0000000b, 0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
-    0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040017, 0x00000007, 0x00000006,
-    0x00000002, 0x00040020, 0x00000008, 0x00000007, 0x00000007, 0x00040017, 0x0000000a, 0x00000006,
-    0x00000003, 0x00040020, 0x0000000b, 0x00000001, 0x0000000a, 0x0004003b, 0x0000000b, 0x0000000c,
-    0x00000001, 0x00030016, 0x00000010, 0x00000020, 0x00040017, 0x00000011, 0x00000010, 0x00000004,
-    0x0005001e, 0x00000012, 0x00000011, 0x00000007, 0x00000007, 0x00040020, 0x00000013, 0x00000009,
-    0x00000012, 0x0004003b, 0x00000013, 0x00000014, 0x00000009, 0x00040015, 0x00000015, 0x00000020,
-    0x00000001, 0x0004002b, 0x00000015, 0x00000016, 0x00000001, 0x00040020, 0x00000017, 0x00000009,
-    0x00000007, 0x00020014, 0x0000001a, 0x00040017, 0x0000001b, 0x0000001a, 0x00000002, 0x00040020,
-    0x00000021, 0x00000007, 0x00000011, 0x0004002b, 0x00000015, 0x00000023, 0x00000000, 0x00040020,
-    0x00000024, 0x00000009, 0x00000011, 0x0004002b, 0x00000015, 0x00000028, 0x00000002, 0x00090019,
-    0x0000002f, 0x00000010, 0x00000001, 0x00000000, 0x00000001, 0x00000000, 0x00000001, 0x00000000,
-    0x0003001b, 0x00000030, 0x0000002f, 0x00040020, 0x00000031, 0x00000000, 0x00000030, 0x0004003b,
-    0x00000031, 0x00000032, 0x00000000, 0x00040017, 0x00000035, 0x00000015, 0x00000002, 0x00040017,
-    0x00000037, 0x00000015, 0x00000003, 0x00040017, 0x0000003d, 0x00000010, 0x00000003, 0x0004002b,
-    0x00000010, 0x0000003f, 0x3f800000, 0x00090019, 0x00000044, 0x00000010, 0x00000001, 0x00000000,
-    0x00000000, 0x00000000, 0x00000002, 0x0000000b, 0x00040020, 0x00000045, 0x00000000, 0x00000044,
-    0x0004003b, 0x00000045, 0x00000046, 0x00000000, 0x0004002b, 0x00000006, 0x0000004b, 0x00000010,
-    0x0004002b, 0x00000006, 0x0000004c, 0x00000008, 0x0004002b, 0x00000006, 0x0000004d, 0x00000001,
-    0x0006002c, 0x0000000a, 0x0000004e, 0x0000004b, 0x0000004c, 0x0000004d, 0x00050036, 0x00000002,
-    0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000008, 0x00000009,
-    0x00000007, 0x0004003b, 0x00000021, 0x00000022, 0x00000007, 0x0004003d, 0x0000000a, 0x0000000d,
-    0x0000000c, 0x0007004f, 0x00000007, 0x0000000e, 0x0000000d, 0x0000000d, 0x00000000, 0x00000001,
-    0x0003003e, 0x00000009, 0x0000000e, 0x0004003d, 0x00000007, 0x0000000f, 0x00000009, 0x00050041,
-    0x00000017, 0x00000018, 0x00000014, 0x00000016, 0x0004003d, 0x00000007, 0x00000019, 0x00000018,
-    0x000500ae, 0x0000001b, 0x0000001c, 0x0000000f, 0x00000019, 0x0004009a, 0x0000001a, 0x0000001d,
-    0x0000001c, 0x000300f7, 0x0000001f, 0x00000000, 0x000400fa, 0x0000001d, 0x0000001e, 0x0000001f,
-    0x000200f8, 0x0000001e, 0x000100fd, 0x000200f8, 0x0000001f, 0x00050041, 0x00000024, 0x00000025,
-    0x00000014, 0x00000023, 0x0004003d, 0x00000011, 0x00000026, 0x00000025, 0x0003003e, 0x00000022,
-    0x00000026, 0x0004003d, 0x00000007, 0x00000027, 0x00000009, 0x00050041, 0x00000017, 0x00000029,
-    0x00000014, 0x00000028, 0x0004003d, 0x00000007, 0x0000002a, 0x00000029, 0x000500b0, 0x0000001b,
-    0x0000002b, 0x00000027, 0x0000002a, 0x0004009b, 0x0000001a, 0x0000002c, 0x0000002b, 0x000300f7,
-    0x0000002e, 0x00000000, 0x000400fa, 0x0000002c, 0x0000002d, 0x0000002e, 0x000200f8, 0x0000002d,
-    0x0004003d, 0x00000030, 0x00000033, 0x00000032, 0x0004003d, 0x00000007, 0x00000034, 0x00000009,
-    0x0004007c, 0x00000035, 0x00000036, 0x00000034, 0x00050051, 0x00000015, 0x00000038, 0x00000036,
-    0x00000000, 0x00050051, 0x00000015, 0x00000039, 0x00000036, 0x00000001, 0x00060050, 0x00000037,
-    0x0000003a, 0x00000038, 0x00000039, 0x00000023, 0x00040064, 0x0000002f, 0x0000003b, 0x00000033,
-    0x0007005f, 0x00000011, 0x0000003c, 0x0000003b, 0x0000003a, 0x00000002, 0x00000023, 0x0008004f,
-    0x0000003d, 0x0000003e, 0x0000003c, 0x0000003c, 0x00000000, 0x00000001, 0x00000002, 0x00050051,
-    0x00000010, 0x00000040, 0x0000003e, 0x00000000, 0x00050051, 0x00000010, 0x00000041, 0x0000003e,
-    0x00000001, 0x00050051, 0x00000010, 0x00000042, 0x0000003e, 0x00000002, 0x00070050, 0x00000011,
-    0x00000043, 0x00000040, 0x00000041, 0x00000042, 0x0000003f, 0x0003003e, 0x00000022, 0x00000043,
-    0x000200f9, 0x0000002e, 0x000200f8, 0x0000002e, 0x0004003d, 0x00000044, 0x00000047, 0x00000046,
-    0x0004003d, 0x00000007, 0x00000048, 0x00000009, 0x0004007c, 0x00000035, 0x00000049, 0x00000048,
-    0x0004003d, 0x00000011, 0x0000004a, 0x00000022, 0x00040063, 0x00000047, 0x00000049, 0x0000004a,
-    0x000100fd, 0x00010038,
+    0x00000033, 0x5f637273, 0x00786574, 0x00030005, 0x00000050, 0x00007675, 0x00040005, 0x00000068,
+    0x5f747364, 0x00676d69, 0x00040047, 0x0000000c, 0x0000000b, 0x0000001c, 0x00030047, 0x00000012,
+    0x00000002, 0x00050048, 0x00000012, 0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000012,
+    0x00000001, 0x00000023, 0x00000010, 0x00050048, 0x00000012, 0x00000002, 0x00000023, 0x00000018,
+    0x00040047, 0x00000033, 0x00000021, 0x00000000, 0x00040047, 0x00000033, 0x00000022, 0x00000000,
+    0x00030047, 0x00000068, 0x00000019, 0x00040047, 0x00000068, 0x00000021, 0x00000001, 0x00040047,
+    0x00000068, 0x00000022, 0x00000000, 0x00040047, 0x00000070, 0x0000000b, 0x00000019, 0x00020013,
+    0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000,
+    0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x00040020, 0x00000008, 0x00000007, 0x00000007,
+    0x00040017, 0x0000000a, 0x00000006, 0x00000003, 0x00040020, 0x0000000b, 0x00000001, 0x0000000a,
+    0x0004003b, 0x0000000b, 0x0000000c, 0x00000001, 0x00030016, 0x00000010, 0x00000020, 0x00040017,
+    0x00000011, 0x00000010, 0x00000004, 0x0005001e, 0x00000012, 0x00000011, 0x00000007, 0x00000007,
+    0x00040020, 0x00000013, 0x00000009, 0x00000012, 0x0004003b, 0x00000013, 0x00000014, 0x00000009,
+    0x00040015, 0x00000015, 0x00000020, 0x00000001, 0x0004002b, 0x00000015, 0x00000016, 0x00000001,
+    0x00040020, 0x00000017, 0x00000009, 0x00000007, 0x00020014, 0x0000001a, 0x00040017, 0x0000001b,
+    0x0000001a, 0x00000002, 0x00040020, 0x00000021, 0x00000007, 0x00000011, 0x0004002b, 0x00000015,
+    0x00000023, 0x00000000, 0x00040020, 0x00000024, 0x00000009, 0x00000011, 0x0004002b, 0x00000015,
+    0x00000027, 0x00000002, 0x00090019, 0x00000030, 0x00000010, 0x00000001, 0x00000000, 0x00000001,
+    0x00000000, 0x00000001, 0x00000000, 0x0003001b, 0x00000031, 0x00000030, 0x00040020, 0x00000032,
+    0x00000000, 0x00000031, 0x0004003b, 0x00000032, 0x00000033, 0x00000000, 0x00040017, 0x00000036,
+    0x00000015, 0x00000002, 0x00040017, 0x00000038, 0x00000015, 0x00000003, 0x00040017, 0x0000003e,
+    0x00000010, 0x00000003, 0x0004002b, 0x00000010, 0x00000040, 0x3f800000, 0x0004002b, 0x00000006,
+    0x00000048, 0x00000000, 0x0005002c, 0x00000007, 0x00000049, 0x00000048, 0x00000048, 0x00040017,
+    0x0000004e, 0x00000010, 0x00000002, 0x00040020, 0x0000004f, 0x00000007, 0x0000004e, 0x0004002b,
+    0x00000010, 0x00000053, 0x3f000000, 0x0005002c, 0x0000004e, 0x00000054, 0x00000053, 0x00000053,
+    0x0004002b, 0x00000010, 0x0000005c, 0x00000000, 0x00090019, 0x00000066, 0x00000010, 0x00000001,
+    0x00000000, 0x00000000, 0x00000000, 0x00000002, 0x0000000b, 0x00040020, 0x00000067, 0x00000000,
+    0x00000066, 0x0004003b, 0x00000067, 0x00000068, 0x00000000, 0x0004002b, 0x00000006, 0x0000006d,
+    0x00000010, 0x0004002b, 0x00000006, 0x0000006e, 0x00000008, 0x0004002b, 0x00000006, 0x0000006f,
+    0x00000001, 0x0006002c, 0x0000000a, 0x00000070, 0x0000006d, 0x0000006e, 0x0000006f, 0x00050036,
+    0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000008,
+    0x00000009, 0x00000007, 0x0004003b, 0x00000021, 0x00000022, 0x00000007, 0x0004003b, 0x0000004f,
+    0x00000050, 0x00000007, 0x0004003d, 0x0000000a, 0x0000000d, 0x0000000c, 0x0007004f, 0x00000007,
+    0x0000000e, 0x0000000d, 0x0000000d, 0x00000000, 0x00000001, 0x0003003e, 0x00000009, 0x0000000e,
+    0x0004003d, 0x00000007, 0x0000000f, 0x00000009, 0x00050041, 0x00000017, 0x00000018, 0x00000014,
+    0x00000016, 0x0004003d, 0x00000007, 0x00000019, 0x00000018, 0x000500ae, 0x0000001b, 0x0000001c,
+    0x0000000f, 0x00000019, 0x0004009a, 0x0000001a, 0x0000001d, 0x0000001c, 0x000300f7, 0x0000001f,
+    0x00000000, 0x000400fa, 0x0000001d, 0x0000001e, 0x0000001f, 0x000200f8, 0x0000001e, 0x000100fd,
+    0x000200f8, 0x0000001f, 0x00050041, 0x00000024, 0x00000025, 0x00000014, 0x00000023, 0x0004003d,
+    0x00000011, 0x00000026, 0x00000025, 0x0003003e, 0x00000022, 0x00000026, 0x00050041, 0x00000017,
+    0x00000028, 0x00000014, 0x00000027, 0x0004003d, 0x00000007, 0x00000029, 0x00000028, 0x00050041,
+    0x00000017, 0x0000002a, 0x00000014, 0x00000016, 0x0004003d, 0x00000007, 0x0000002b, 0x0000002a,
+    0x000500aa, 0x0000001b, 0x0000002c, 0x00000029, 0x0000002b, 0x0004009b, 0x0000001a, 0x0000002d,
+    0x0000002c, 0x000300f7, 0x0000002f, 0x00000000, 0x000400fa, 0x0000002d, 0x0000002e, 0x00000045,
+    0x000200f8, 0x0000002e, 0x0004003d, 0x00000031, 0x00000034, 0x00000033, 0x0004003d, 0x00000007,
+    0x00000035, 0x00000009, 0x0004007c, 0x00000036, 0x00000037, 0x00000035, 0x00050051, 0x00000015,
+    0x00000039, 0x00000037, 0x00000000, 0x00050051, 0x00000015, 0x0000003a, 0x00000037, 0x00000001,
+    0x00060050, 0x00000038, 0x0000003b, 0x00000039, 0x0000003a, 0x00000023, 0x00040064, 0x00000030,
+    0x0000003c, 0x00000034, 0x0007005f, 0x00000011, 0x0000003d, 0x0000003c, 0x0000003b, 0x00000002,
+    0x00000023, 0x0008004f, 0x0000003e, 0x0000003f, 0x0000003d, 0x0000003d, 0x00000000, 0x00000001,
+    0x00000002, 0x00050051, 0x00000010, 0x00000041, 0x0000003f, 0x00000000, 0x00050051, 0x00000010,
+    0x00000042, 0x0000003f, 0x00000001, 0x00050051, 0x00000010, 0x00000043, 0x0000003f, 0x00000002,
+    0x00070050, 0x00000011, 0x00000044, 0x00000041, 0x00000042, 0x00000043, 0x00000040, 0x0003003e,
+    0x00000022, 0x00000044, 0x000200f9, 0x0000002f, 0x000200f8, 0x00000045, 0x00050041, 0x00000017,
+    0x00000046, 0x00000014, 0x00000027, 0x0004003d, 0x00000007, 0x00000047, 0x00000046, 0x000500ac,
+    0x0000001b, 0x0000004a, 0x00000047, 0x00000049, 0x0004009b, 0x0000001a, 0x0000004b, 0x0000004a,
+    0x000300f7, 0x0000004d, 0x00000000, 0x000400fa, 0x0000004b, 0x0000004c, 0x0000004d, 0x000200f8,
+    0x0000004c, 0x0004003d, 0x00000007, 0x00000051, 0x00000009, 0x00040070, 0x0000004e, 0x00000052,
+    0x00000051, 0x00050081, 0x0000004e, 0x00000055, 0x00000052, 0x00000054, 0x00050041, 0x00000017,
+    0x00000056, 0x00000014, 0x00000016, 0x0004003d, 0x00000007, 0x00000057, 0x00000056, 0x00040070,
+    0x0000004e, 0x00000058, 0x00000057, 0x00050088, 0x0000004e, 0x00000059, 0x00000055, 0x00000058,
+    0x0003003e, 0x00000050, 0x00000059, 0x0004003d, 0x00000031, 0x0000005a, 0x00000033, 0x0004003d,
+    0x0000004e, 0x0000005b, 0x00000050, 0x00050051, 0x00000010, 0x0000005d, 0x0000005b, 0x00000000,
+    0x00050051, 0x00000010, 0x0000005e, 0x0000005b, 0x00000001, 0x00060050, 0x0000003e, 0x0000005f,
+    0x0000005d, 0x0000005e, 0x0000005c, 0x00070058, 0x00000011, 0x00000060, 0x0000005a, 0x0000005f,
+    0x00000002, 0x0000005c, 0x0008004f, 0x0000003e, 0x00000061, 0x00000060, 0x00000060, 0x00000000,
+    0x00000001, 0x00000002, 0x00050051, 0x00000010, 0x00000062, 0x00000061, 0x00000000, 0x00050051,
+    0x00000010, 0x00000063, 0x00000061, 0x00000001, 0x00050051, 0x00000010, 0x00000064, 0x00000061,
+    0x00000002, 0x00070050, 0x00000011, 0x00000065, 0x00000062, 0x00000063, 0x00000064, 0x00000040,
+    0x0003003e, 0x00000022, 0x00000065, 0x000200f9, 0x0000004d, 0x000200f8, 0x0000004d, 0x000200f9,
+    0x0000002f, 0x000200f8, 0x0000002f, 0x0004003d, 0x00000066, 0x00000069, 0x00000068, 0x0004003d,
+    0x00000007, 0x0000006a, 0x00000009, 0x0004007c, 0x00000036, 0x0000006b, 0x0000006a, 0x0004003d,
+    0x00000011, 0x0000006c, 0x00000022, 0x00040063, 0x00000069, 0x0000006b, 0x0000006c, 0x000100fd,
+    0x00010038,
 };
 
 struct PresentPushConstants {
@@ -175,6 +213,7 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   presenter_ = presenter;
   perf_on_ = REXCVAR_GET(ssx_native_perf_stats);
   perf_window_start_ns_ = perf_on_ ? PerfNowNs() : 0;
+  aniso_override_ = REXCVAR_GET(ssx_native_anisotropic_override);
   submission_tracker_ =
       std::make_unique<rex::ui::vulkan::VulkanSubmissionTracker>(vulkan_device_);
   if (!ExtraVk().Load(vulkan_device_)) {
@@ -183,15 +222,31 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   uniform_alignment_ =
       std::max<VkDeviceSize>(vulkan_device_->properties().minUniformBufferOffsetAlignment, 16);
 
+  const bool explicit_scale =
+      rex::cvar::GetFlagSource("ssx_resolution_scale") != rex::cvar::Source::kDefault;
+  const std::string& res_preset = REXCVAR_GET(ssx_resolution);
+  present_override_w_ = 0;
+  present_override_h_ = 0;
+  if (explicit_scale) {
+    render_scale_ = uint32_t(std::clamp(REXCVAR_GET(ssx_resolution_scale), 1, 3));
+  } else if (res_preset == "1080p") {
+    render_scale_ = 2u;
+    present_override_w_ = 1920u;
+    present_override_h_ = 1080u;
+  } else if (res_preset == "1440p") {
+    render_scale_ = 2u;
+  } else if (res_preset == "2160p") {
+    render_scale_ = 3u;
+  } else {
+    render_scale_ = 1u;
+  }
+
   if (!texture_manager_) {
     texture_manager_ = std::make_unique<TextureManager>();
   }
-  if (!texture_manager_->Initialize(vulkan_device_, submission_tracker_.get())) {
+  if (!texture_manager_->Initialize(vulkan_device_, submission_tracker_.get(), render_scale_)) {
     REXLOG_ERROR("NativeRenderer: Failed to initialize TextureManager");
     return false;
-  }
-  if (memory_) {
-    texture_manager_->SetMemory(memory_);
   }
   texture_manager_->SetPreRecordHook([this]() { EndRenderingLocked(); });
 
@@ -208,8 +263,11 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
     REXLOG_ERROR("NativeRenderer: Failed to initialize BufferManager");
     return false;
   }
+  if (memory_) {
+    AttachMemoryLocked(memory_);
+  }
   render_target_manager_ = std::make_unique<RenderTargetManager>();
-  render_target_manager_->Initialize(vulkan_device_);
+  render_target_manager_->Initialize(vulkan_device_, render_scale_);
   state_decoder_ = std::make_unique<StateDecoder>();
 
   if (!CreateSubmissionResources() || !CreateNullImages() || !CreatePresentPipeline()) {
@@ -224,11 +282,14 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   }
 
   initialized_ = true;
-  ShaderManager::Get().Initialize(vulkan_device_, 1, 1);
+  ShaderManager::Get().Initialize(vulkan_device_, render_scale_, render_scale_);
   REXLOG_INFO(
-      "NativeRenderer: Initialized (dynamic_rendering={}, shared_memory_bindings={}, "
-      "ring={} x {} MiB, draws={})",
-      draws_supported_, shared_memory_binding_count, kSubmissionSlotCount, kRingSlotSize >> 20,
+      "NativeRenderer: Initialized (scale={}x, preset={}, present={}x{}, dynamic_rendering={}, "
+      "shared_memory_bindings={}, ring={} x {} MiB, draws={})",
+      render_scale_, explicit_scale ? "explicit_scale" : res_preset,
+      present_override_w_ ? present_override_w_ : 1280u * render_scale_,
+      present_override_h_ ? present_override_h_ : 720u * render_scale_, draws_supported_,
+      shared_memory_binding_count, kSubmissionSlotCount, kRingSlotSize >> 20,
       REXCVAR_GET(ssx_native_draws));
   return true;
 }
@@ -309,15 +370,27 @@ bool NativeRenderer::CreateSubmissionResources() {
     slot.shared_memory_set = sets[0];
     slot.constants_set = sets[1];
 
-    const VkBuffer ring = buffer_manager_->slot_buffer(i);
+    const VkBuffer vb_heap = buffer_manager_->vb_heap_buffer();
+    const VkDeviceSize vb_size = buffer_manager_->vb_heap_size();
+    const VkDeviceSize max_ssbo = vulkan_device_->properties().maxStorageBufferRange;
     std::vector<VkDescriptorBufferInfo> shared_infos(shared_count);
-    const VkDeviceSize shared_range =
-        std::min<VkDeviceSize>(kRingSlotSize, vulkan_device_->properties().maxStorageBufferRange);
-    for (auto& info : shared_infos) {
-      info.buffer = ring;
-      info.offset = 0;
-      info.range = shared_range;
+    if (shared_count == 4u) {
+      constexpr VkDeviceSize kPerBinding = 128ull * 1024ull * 1024ull;
+      for (uint32_t b = 0; b < shared_count; ++b) {
+        const VkDeviceSize off = VkDeviceSize(b) * kPerBinding;
+        if (off < vb_size) {
+          shared_infos[b] = {vb_heap, off, std::min(vb_size - off, std::min(kPerBinding, max_ssbo))};
+        } else {
+          shared_infos[b] = {vb_heap, 0, 16};
+        }
+      }
+    } else {
+      const VkDeviceSize shared_range = std::min(vb_size, max_ssbo);
+      for (auto& info : shared_infos) {
+        info = {vb_heap, 0, shared_range};
+      }
     }
+    const VkBuffer ring = buffer_manager_->slot_buffer(i);
     std::array<VkDescriptorBufferInfo, SpirvShaderTranslator::kConstantBufferCount> const_infos{};
     for (uint32_t c = 0; c < SpirvShaderTranslator::kConstantBufferCount; ++c) {
       const_infos[c].buffer = ring;
@@ -429,8 +502,8 @@ bool NativeRenderer::CreatePresentPipeline() {
   }
   VkSamplerCreateInfo sampler_info{};
   sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-  sampler_info.magFilter = VK_FILTER_NEAREST;
-  sampler_info.minFilter = VK_FILTER_NEAREST;
+  sampler_info.magFilter = VK_FILTER_LINEAR;
+  sampler_info.minFilter = VK_FILTER_LINEAR;
   sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -469,6 +542,15 @@ void NativeRenderer::Shutdown() {
 
   const auto& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
+
+  write_watcher_.Detach();
+  for (auto& entry : draw_shader_cache_) {
+    entry = DrawShaderEntry{};
+  }
+  last_color_rt_ = nullptr;
+  last_depth_rt_ = nullptr;
+  tex_set_cache_.fill({});
+  tex_set_cache_gen_ = 1;
 
   if (render_target_manager_) {
     render_target_manager_->Shutdown();
@@ -537,11 +619,19 @@ bool NativeRenderer::BeginCommandsLocked() {
     REXLOG_ERROR("NativeRenderer: vkResetDescriptorPool failed");
     return false;
   }
-  buffer_manager_->BeginSlot(current_slot_);
+  open_submission_ = submission_tracker_->GetCurrentSubmission();
+  completed_submission_ = submission_tracker_->UpdateAndGetCompletedSubmission();
+  buffer_manager_->BeginSlot(current_slot_, completed_submission_, open_submission_, frame_index_);
   InvalidateConstantCachesLocked();
-  recorded_.valid = false;
-  ring_index_buffer_bound_ = false;
-  texture_set_cache_.clear();
+  recorded_ = RecordedDrawState{};
+  bound_index_buffer_ = VK_NULL_HANDLE;
+  bound_index_type_ = VK_INDEX_TYPE_MAX_ENUM;
+  if (++tex_set_cache_gen_ == 0u) {
+    tex_set_cache_.fill({});
+    tex_set_cache_gen_ = 1u;
+  }
+  last_float_upload_[0].submission = 0;
+  last_float_upload_[1].submission = 0;
 
   VkCommandBufferBeginInfo begin_info{};
   begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -551,7 +641,6 @@ bool NativeRenderer::BeginCommandsLocked() {
     return false;
   }
   cmd_open_ = true;
-  open_submission_ = submission_tracker_->GetCurrentSubmission();
   rendering_active_ = false;
   active_color_ = nullptr;
   active_depth_ = nullptr;
@@ -654,7 +743,8 @@ void NativeRenderer::InvalidateConstantCachesLocked() {
 
 bool NativeRenderer::UploadConstantLocked(ConstantUploadCache& cache, const void* data,
                                           size_t size, uint32_t& offset_out) {
-  if (cache.valid && cache.last_bytes.size() == size &&
+  static_assert(sizeof(rex::graphics::SpirvShaderTranslator::SystemConstants) <= 768u);
+  if (cache.valid && cache.last_size == size &&
       std::memcmp(cache.last_bytes.data(), data, size) == 0) {
     offset_out = uint32_t(cache.last_offset);
     return true;
@@ -666,10 +756,14 @@ bool NativeRenderer::UploadConstantLocked(ConstantUploadCache& cache, const void
   }
   std::memcpy(dst, data, size);
   perf_.constant_bytes += size;
-  cache.last_bytes.assign(static_cast<const uint8_t*>(data),
-                          static_cast<const uint8_t*>(data) + size);
-  cache.last_offset = offset;
-  cache.valid = true;
+  if (size <= cache.last_bytes.size()) {
+    std::memcpy(cache.last_bytes.data(), data, size);
+    cache.last_size = size;
+    cache.last_offset = offset;
+    cache.valid = true;
+  } else {
+    cache.valid = false;
+  }
   offset_out = uint32_t(offset);
   return true;
 }
@@ -741,7 +835,7 @@ bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_writte
   }
   vulkan_device_->functions().vkCmdBeginRendering(cmd, &info);
   ++perf_.render_passes;
-  recorded_.valid = false;
+  recorded_ = RecordedDrawState{};
   rendering_active_ = true;
   active_color_ = color;
   active_depth_ = depth;
@@ -1016,12 +1110,14 @@ void NativeRenderer::SetVertexShaderConstantF(uint8_t* base, uint32_t start_reg,
   }
   const uint32_t count = std::min(vec4_count, 256u - start_reg);
   const auto* src = rex::memory::GuestPtr<const uint32_t*>(base, ptr);
-  std::lock_guard lock(const_mutex_);
-  for (uint32_t i = 0; i < count; ++i) {
-    for (uint32_t c = 0; c < 4; ++c) {
-      const uint32_t bits = rex::memory::load_and_swap<uint32_t>(&src[i * 4u + c]);
-      vs_float_consts_[start_reg + i][c] = std::bit_cast<float>(bits);
-    }
+  rex::memory::copy_and_swap<uint32_t>(
+      reinterpret_cast<uint32_t*>(vs_float_consts_[start_reg].data()), src, count * 4u);
+  const uint32_t end_reg = start_reg + count;
+  for (uint32_t w = start_reg >> 6; w <= ((end_reg - 1u) >> 6); ++w) {
+    const uint32_t lo = w == (start_reg >> 6) ? (start_reg & 63u) : 0u;
+    const uint32_t hi = w == ((end_reg - 1u) >> 6) ? (((end_reg - 1u) & 63u) + 1u) : 64u;
+    const uint64_t mask = (hi - lo == 64u) ? ~0ull : (((uint64_t(1) << (hi - lo)) - 1ull) << lo);
+    vs_float_dirty_[w] |= mask;
   }
 }
 
@@ -1032,12 +1128,14 @@ void NativeRenderer::SetPixelShaderConstantF(uint8_t* base, uint32_t start_reg, 
   }
   const uint32_t count = std::min(vec4_count, 256u - start_reg);
   const auto* src = rex::memory::GuestPtr<const uint32_t*>(base, ptr);
-  std::lock_guard lock(const_mutex_);
-  for (uint32_t i = 0; i < count; ++i) {
-    for (uint32_t c = 0; c < 4; ++c) {
-      const uint32_t bits = rex::memory::load_and_swap<uint32_t>(&src[i * 4u + c]);
-      ps_float_consts_[start_reg + i][c] = std::bit_cast<float>(bits);
-    }
+  rex::memory::copy_and_swap<uint32_t>(
+      reinterpret_cast<uint32_t*>(ps_float_consts_[start_reg].data()), src, count * 4u);
+  const uint32_t end_reg = start_reg + count;
+  for (uint32_t w = start_reg >> 6; w <= ((end_reg - 1u) >> 6); ++w) {
+    const uint32_t lo = w == (start_reg >> 6) ? (start_reg & 63u) : 0u;
+    const uint32_t hi = w == ((end_reg - 1u) >> 6) ? (((end_reg - 1u) & 63u) + 1u) : 64u;
+    const uint64_t mask = (hi - lo == 64u) ? ~0ull : (((uint64_t(1) << (hi - lo)) - 1ull) << lo);
+    ps_float_dirty_[w] |= mask;
   }
 }
 
@@ -1046,16 +1144,17 @@ void NativeRenderer::SyncDirtyFloatConstants(uint8_t* base, uint32_t dev) {
   if (!base || !IsPlausibleGuestAddr(dev)) {
     return;
   }
-  const uint64_t vs_dirty = rex::memory::load_and_swap<uint64_t>(
-      rex::memory::GuestPtr<const void*>(base, dev + dev_offsets::kVsFloatDirtyMask));
-  const uint64_t ps_dirty = rex::memory::load_and_swap<uint64_t>(
-      rex::memory::GuestPtr<const void*>(base, dev + dev_offsets::kPsFloatDirtyMask));
-  if ((vs_dirty | ps_dirty) == 0ull) {
+  const uint64_t raw_vs = *rex::memory::GuestPtr<const uint64_t*>(
+      base, dev + dev_offsets::kVsFloatDirtyMask);
+  const uint64_t raw_ps = *rex::memory::GuestPtr<const uint64_t*>(
+      base, dev + dev_offsets::kPsFloatDirtyMask);
+  if ((raw_vs | raw_ps) == 0ull) {
     return;
   }
 
   auto sync_bank = [&](uint64_t mask, uint32_t mask_offset, uint32_t bank_offset,
                        std::array<std::array<float, 4>, 256>& dst,
+                       std::array<uint64_t, 4>& dirty_bits,
                        std::atomic<uint64_t>& counter) {
     if (mask == 0ull) {
       return;
@@ -1068,22 +1167,24 @@ void NativeRenderer::SyncDirtyFloatConstants(uint8_t* base, uint32_t dev) {
       const uint32_t base_reg = block * 4u;
       const auto* src = rex::memory::GuestPtr<const uint32_t*>(
           base, dev + bank_offset + base_reg * 16u);
-      for (uint32_t i = 0; i < 4u; ++i) {
-        for (uint32_t c = 0; c < 4u; ++c) {
-          const uint32_t bits = rex::memory::load_and_swap<uint32_t>(&src[i * 4u + c]);
-          dst[base_reg + i][c] = std::bit_cast<float>(bits);
-        }
-      }
+      rex::memory::copy_and_swap<uint32_t>(
+          reinterpret_cast<uint32_t*>(dst[base_reg].data()), src, 16u);
+      dirty_bits[base_reg >> 6] |= uint64_t(0xFull) << (base_reg & 63u);
       counter.fetch_add(1, std::memory_order_relaxed);
     }
     rex::memory::store_and_swap<uint64_t>(rex::memory::GuestPtr(base, dev + mask_offset), 0ull);
   };
 
-  std::lock_guard lock(const_mutex_);
-  sync_bank(vs_dirty, dev_offsets::kVsFloatDirtyMask, dev_offsets::kVsFloatConstants,
-            vs_float_consts_, inline_vs_const_syncs_);
-  sync_bank(ps_dirty, dev_offsets::kPsFloatDirtyMask, dev_offsets::kPsFloatConstants,
-            ps_float_consts_, inline_ps_const_syncs_);
+  if (raw_vs != 0ull) {
+    const uint64_t vs_dirty = rex::memory::load_and_swap<uint64_t>(&raw_vs);
+    sync_bank(vs_dirty, dev_offsets::kVsFloatDirtyMask, dev_offsets::kVsFloatConstants,
+              vs_float_consts_, vs_float_dirty_, inline_vs_const_syncs_);
+  }
+  if (raw_ps != 0ull) {
+    const uint64_t ps_dirty = rex::memory::load_and_swap<uint64_t>(&raw_ps);
+    sync_bank(ps_dirty, dev_offsets::kPsFloatDirtyMask, dev_offsets::kPsFloatConstants,
+              ps_float_consts_, ps_float_dirty_, inline_ps_const_syncs_);
+  }
 }
 
 void NativeRenderer::NotifyGuestBufferWrite() noexcept {
@@ -1268,6 +1369,7 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
   }
 
   std::lock_guard lock(gpu_mutex_);
+  aniso_override_ = REXCVAR_GET(ssx_native_anisotropic_override);
   dev = ResolveDeviceAddr(base, dev);
   const uint32_t swap_fence = current_fence_++;
   last_inserted_fence_ = swap_fence;
@@ -1283,13 +1385,17 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
                                                          open_submission_);
       fb_valid = fb_handle.is_valid;
     }
+    const uint32_t scaled_fb_w = fb_valid ? fb_handle.width : fb_w * render_scale_;
+    const uint32_t scaled_fb_h = fb_valid ? fb_handle.height : fb_h * render_scale_;
+    const uint32_t present_w = present_override_w_ ? present_override_w_ : scaled_fb_w;
+    const uint32_t present_h = present_override_h_ ? present_override_h_ : scaled_fb_h;
     presenter_->RefreshGuestOutput(
-        fb_w, fb_h, display_w, display_h,
-        [this, fb_w, fb_h, fb_valid, &fb_handle](
+        present_w, present_h, display_w, display_h,
+        [this, present_w, present_h, fb_valid, &fb_handle](
             rex::ui::Presenter::GuestOutputRefreshContext& context) {
           auto& vk_ctx = static_cast<
               rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext&>(context);
-          return PresentLocked(vk_ctx, fb_w, fb_h, fb_valid ? &fb_handle : nullptr);
+          return PresentLocked(vk_ctx, present_w, present_h, fb_valid ? &fb_handle : nullptr);
         });
   }
   // Submit anything still open (e.g. RefreshGuestOutput skipped the refresher).
@@ -1394,7 +1500,8 @@ void NativeRenderer::PerfReportLocked() {
   }
   std::array<uint64_t, size_t(PerfStage::kCount)> ns{};
   for (size_t i = 0; i < ns.size(); ++i) {
-    ns[i] = perf_.stage_ns[i].exchange(0, std::memory_order_relaxed);
+    ns[i] = perf_.stage_ns[i].exchange(0, std::memory_order_relaxed) + perf_.draw_stage_ns[i];
+    perf_.draw_stage_ns[i] = 0;
   }
   const double secs = double(window_ns) * 1e-9;
   const double frames = double(std::max<uint64_t>(perf_.frames, 1));
@@ -1446,16 +1553,30 @@ void NativeRenderer::PerfReportLocked() {
   stages += fmt::format("other={:.2f}", double(other_ns) * 1e-3 / draws);
   REXLOG_INFO("NativeRenderer perf: us/draw {}", stages);
   const uint64_t write_gen = buffer_manager_ ? buffer_manager_->write_generation() : 0;
+  const uint64_t vb_hits = buffer_manager_ ? buffer_manager_->static_vb_hits() : 0;
+  const uint64_t vb_lookups = buffer_manager_ ? buffer_manager_->static_vb_lookups() : 0;
+  const uint64_t ib_hits = buffer_manager_ ? buffer_manager_->static_ib_hits() : 0;
+  const uint64_t ib_lookups = buffer_manager_ ? buffer_manager_->static_ib_lookups() : 0;
+  const uint64_t vb_d_hits = vb_hits - perf_last_vb_hits_;
+  const uint64_t vb_d_lookups = vb_lookups - perf_last_vb_lookups_;
+  const uint64_t ib_d_hits = ib_hits - perf_last_ib_hits_;
+  const uint64_t ib_d_lookups = ib_lookups - perf_last_ib_lookups_;
   REXLOG_INFO(
       "NativeRenderer perf: vertex streams/f={:.0f} (range-limited {:.0f}%) whole-buffer "
-      "equivalent={:.0f} KiB/f, VB/IB/texture locks/f={:.1f}",
+      "equivalent={:.0f} KiB/f, VB/IB/texture locks/f={:.1f} static_hit(vb={:.0f}%, ib={:.0f}%)",
       double(perf_.vertex_streams) / frames,
       perf_.vertex_streams ? 100.0 * double(perf_.vertex_range_streams) /
                                  double(perf_.vertex_streams)
                            : 0.0,
       double(perf_.vertex_full_bytes) / 1024.0 / frames,
-      double(write_gen - perf_last_write_gen_) / frames);
+      double(write_gen - perf_last_write_gen_) / frames,
+      vb_d_lookups ? 100.0 * double(vb_d_hits) / double(vb_d_lookups) : 0.0,
+      ib_d_lookups ? 100.0 * double(ib_d_hits) / double(ib_d_lookups) : 0.0);
   perf_last_write_gen_ = write_gen;
+  perf_last_vb_hits_ = vb_hits;
+  perf_last_vb_lookups_ = vb_lookups;
+  perf_last_ib_hits_ = ib_hits;
+  perf_last_ib_lookups_ = ib_lookups;
   perf_.vertex_streams = perf_.vertex_range_streams = perf_.vertex_full_bytes = 0;
 
   perf_.draw_hook_ns = 0;
@@ -1530,9 +1651,14 @@ void NativeRenderer::LogSummary() const {
     REXLOG_INFO("  primitive restart: enabled_draws={} reset_index_seen_draws={}",
                 stats_.restart_draws, stats_.reset_index_seen_draws);
     if (buffer_manager_) {
-      REXLOG_INFO("  ring: uploaded={} MiB dedup_hits={} high_watermark={} KiB",
-                  buffer_manager_->bytes_uploaded_total() >> 20,
-                  buffer_manager_->dedup_hits_total(), buffer_manager_->high_watermark() >> 10);
+      REXLOG_INFO(
+          "  ring: uploaded={} MiB dedup_hits={} high_watermark={} KiB, static_vb={}/{} (ups={}), "
+          "static_ib={}/{} (ups={})",
+          buffer_manager_->bytes_uploaded_total() >> 20, buffer_manager_->dedup_hits_total(),
+          buffer_manager_->high_watermark() >> 10, buffer_manager_->static_vb_hits(),
+          buffer_manager_->static_vb_lookups(), buffer_manager_->static_vb_uploads(),
+          buffer_manager_->static_ib_hits(), buffer_manager_->static_ib_lookups(),
+          buffer_manager_->static_ib_uploads());
     }
     if (pipeline_cache_) {
       REXLOG_INFO("  pipelines={} pipeline_failures={}", pipeline_cache_->pipeline_count(),
@@ -1568,12 +1694,24 @@ void NativeRenderer::LogSummary() const {
   }
 }
 
+void NativeRenderer::AttachMemoryLocked(rex::memory::Memory* memory) {
+  memory_ = memory;
+  if (memory_) {
+    write_watcher_.Attach(memory_);
+  } else {
+    write_watcher_.Detach();
+  }
+  if (texture_manager_) {
+    texture_manager_->SetMemory(memory_, memory_ ? &write_watcher_ : nullptr);
+  }
+  if (buffer_manager_) {
+    buffer_manager_->SetWriteWatcher(memory_ ? &write_watcher_ : nullptr);
+  }
+}
+
 void NativeRenderer::SetMemory(rex::memory::Memory* memory) {
   std::lock_guard lock(gpu_mutex_);
-  memory_ = memory;
-  if (texture_manager_) {
-    texture_manager_->SetMemory(memory_);
-  }
+  AttachMemoryLocked(memory);
 }
 
 void NativeRenderer::OnDrawForTextureDump(uint8_t* base, uint32_t dev) {
@@ -1583,8 +1721,7 @@ void NativeRenderer::OnDrawForTextureDump(uint8_t* base, uint32_t dev) {
   }
   if (!memory_) {
     if (auto* gs = NativeGraphicsSystem::Instance()) {
-      memory_ = gs->memory();
-      texture_manager_->SetMemory(memory_);
+      AttachMemoryLocked(gs->memory());
     }
   }
   // The dump path uses internal submissions; flush ours first to keep ordering.

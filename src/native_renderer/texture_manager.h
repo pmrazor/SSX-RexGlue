@@ -28,6 +28,7 @@
 #include <rex/ui/vulkan/submission_tracker.h>
 #include <rex/ui/vulkan/upload_buffer_pool.h>
 
+#include "native_renderer/physical_write_watcher.h"
 #include "native_renderer/render_target_manager.h"
 
 REXCVAR_DECLARE(std::string, ssx_native_texture_dump);
@@ -93,8 +94,12 @@ struct TextureHandle {
   uint8_t swizzled_signs = 0;
   uint32_t width = 0;
   uint32_t height = 0;
+  uint32_t scale_x = 1;
+  uint32_t scale_y = 1;
   uint32_t depth_or_layers = 0;
   uint32_t mip_levels = 0;
+  uint8_t mip_min_level = 0;
+  uint8_t mip_max_level = 0;
   rex::graphics::xenos::DataDimension dimension =
       rex::graphics::xenos::DataDimension::k2DOrStacked;
   rex::graphics::xenos::TextureFormat guest_format =
@@ -137,11 +142,14 @@ class TextureManager {
   };
 
   bool Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device,
-                  rex::ui::vulkan::VulkanSubmissionTracker* submission_tracker);
-  // Registers the physical-memory write-watch callback used to detect CPU writes into cached
-  // textures (unless --ssx_native_texture_watch=false).
-  void SetMemory(rex::memory::Memory* memory);
+                  rex::ui::vulkan::VulkanSubmissionTracker* submission_tracker,
+                  uint32_t resolution_scale = 1);
+  // Registers the shared physical-memory write-watch tracker used to detect CPU writes
+  // into cached textures (unless --ssx_native_texture_watch=false).
+  void SetMemory(rex::memory::Memory* memory, PhysicalWriteWatcher* watcher = nullptr);
   void Shutdown();
+  uint32_t resolution_scale() const noexcept { return resolution_scale_; }
+  RtScale GetResolvedTextureScale(const TextureKey& key) const noexcept;
 
   // Advances the frame counter for per-frame content-hash validation and reclaims
   // completed staging buffers / descriptor sets.
@@ -313,6 +321,10 @@ class TextureManager {
     bool invalidated = true;
     bool gpu_resident = false;
     bool resolved_rb_swapped = false;
+    uint32_t host_width = 0;
+    uint32_t host_height = 0;
+    uint8_t scale_x = 1;
+    uint8_t scale_y = 1;
     uint64_t last_dump_attempt_hash = 0;
     bool dump_attempted = false;
   };
@@ -334,13 +346,21 @@ class TextureManager {
     uint64_t submission_index = 0;
   };
 
+  struct DeferredDestroyImage {
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation allocation = VK_NULL_HANDLE;
+    std::vector<VkImageView> views;
+    uint64_t submission_index = 0;
+  };
+
   bool InitHostFormatTable();
   bool InitLoadPipelines();
   void DestroyEntryResources(TextureEntry& entry);
 
   bool BuildTextureKey(const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
                        TextureKey& key_out, uint8_t& swizzled_signs_out,
-                       FetchRejectReason* reject_reason_out = nullptr) const;
+                       FetchRejectReason* reject_reason_out = nullptr,
+                       uint8_t* mip_min_level_out = nullptr) const;
   // Called with stats_mutex_ held. Counts the rejection and, with
   // --ssx_native_texture_fetch_diag, logs the first occurrence of each distinct
   // raw fetch constant (capped at kMaxFetchDiagSamples).
@@ -350,17 +370,14 @@ class TextureManager {
       const TextureKey& key) const;
   bool IsSignedVersionSeparateForFormat(const TextureKey& key) const;
 
-  TextureEntry* FindOrCreateEntry(const TextureKey& key);
+  TextureEntry* FindOrCreateEntry(const TextureKey& key, RtScale desired_scale = {1u, 1u},
+                                  bool exact_scale = false);
   VkImageView GetOrCreateView(TextureEntry& entry, bool is_signed, uint32_t host_swizzle,
                               bool is_array);
 
   uint64_t ComputeContentFingerprint(const TextureEntry& entry) const;
 
   // Write-watch (CPU-write invalidation) helpers.
-  static std::pair<uint32_t, uint32_t> MemoryInvalidationThunk(void* context,
-                                                               uint32_t physical_address_start,
-                                                               uint32_t length, bool exact_range);
-  void OnPhysicalWrite(uint32_t physical_address_start, uint32_t length);
   void ArmEntry(TextureEntry& entry);
   bool IsEntryDirty(TextureEntry& entry);
   void LogPerfStats();
@@ -387,19 +404,19 @@ class TextureManager {
   rex::ui::vulkan::VulkanSubmissionTracker* submission_tracker_ = nullptr;
   rex::memory::Memory* memory_ = nullptr;
   bool initialized_ = false;
+  uint32_t resolution_scale_ = 1;
 
   static constexpr uint32_t kPhysicalMemBytes = 0x20000000u;
   static constexpr uint32_t kPhysicalPages = kPhysicalMemBytes >> 12;
 
-  // Write watch: one epoch per 4 KiB physical page, written from guest threads by the
-  // invalidation callback and read on the render thread.
-  void* invalidation_handle_ = nullptr;
-  std::unique_ptr<std::atomic<uint32_t>[]> page_epoch_;
-  std::atomic<uint32_t> write_epoch_{0};
+  // Shared 2-level write watcher (owned by NativeRenderer).
+  PhysicalWriteWatcher* watcher_ = nullptr;
+  bool use_texture_watch_ = false;
 
-  // Per-second perf counters (render thread only except callback counters).
-  std::atomic<uint64_t> stat_callbacks_{0};
-  std::atomic<uint64_t> stat_callback_pages_{0};
+  // Per-second perf counters (render thread only).
+  uint64_t prev_watcher_callbacks_ = 0;
+  uint64_t prev_watcher_callback_pages_ = 0;
+  uint64_t prev_watcher_scans_ = 0;
   mutable uint64_t stat_hash_calls_ = 0;
   mutable uint64_t stat_hash_bytes_ = 0;
   uint64_t stat_hash_ns_ = 0;
@@ -445,6 +462,7 @@ class TextureManager {
 
   std::deque<PendingDescFree> pending_desc_frees_;
   std::deque<DeferredDestroyBuffer> deferred_destroy_buffers_;
+  std::deque<DeferredDestroyImage> deferred_destroy_images_;
 
   std::unordered_map<TextureKey, TextureEntry, TextureKey::Hasher> textures_;
 
@@ -458,7 +476,7 @@ class TextureManager {
     bool gpu_resident = false;
     bool resolved_rb_swapped = false;
   };
-  static constexpr uint32_t kFastResolveCacheSize = 64;
+  static constexpr uint32_t kFastResolveCacheSize = 1024;
   std::array<FastResolveEntry, kFastResolveCacheSize> fast_resolve_{};
   uint64_t total_fast_hits_ = 0;
   uint64_t current_frame_ = 1;
