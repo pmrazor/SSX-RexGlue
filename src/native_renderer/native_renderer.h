@@ -38,6 +38,7 @@
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_frames);
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_start_seconds);
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_stride);
+REXCVAR_DECLARE(bool, ssx_native_predication_diag);
 REXCVAR_DECLARE(std::string, ssx_native_resolve_dump);
 REXCVAR_DECLARE(bool, ssx_native_draws);
 REXCVAR_DECLARE(bool, ssx_native_perf_stats);
@@ -331,6 +332,9 @@ class NativeRenderer {
 
   mutable std::mutex diag_mutex_;
   std::unordered_map<uint32_t, uint64_t> predication_r4_counts_;
+  // Key = (r4 << 32) | caller LR, to show which call sites use which value.
+  std::unordered_map<uint64_t, uint64_t> predication_r4_lr_counts_;
+  std::unordered_set<uint64_t> predication_logged_pairs_;
   std::unordered_set<uint32_t> warned_dead_paths_;
   std::atomic<uint64_t> dead_path_hits_{0};
   std::atomic<uint64_t> swap_count_{0};

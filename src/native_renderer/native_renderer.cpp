@@ -29,6 +29,10 @@ REXCVAR_DEFINE_INT32(ssx_native_draw_log_start_seconds, 0, "SSX",
 REXCVAR_DEFINE_INT32(ssx_native_draw_log_stride, 1, "SSX",
                      "Native renderer: log every Nth frame of the draw-log window (the window "
                      "covers ssx_native_draw_log_frames logged frames).");
+REXCVAR_DEFINE_BOOL(ssx_native_predication_diag, false, "SSX",
+                    "Native renderer: log SetPredication r4 and caller LR once per distinct "
+                    "(r4, LR) pair (R8), and always include per-value counts in the shutdown "
+                    "summary.");
 REXCVAR_DEFINE_STRING(ssx_native_resolve_dump, "", "SSX",
                       "Native renderer debug: directory to dump every resolve destination as PNG "
                       "(plus float min/max/mean in the log) during the draw-log window. Stalls "
@@ -1093,21 +1097,26 @@ void NativeRenderer::OnSetPredication(uint8_t* base, uint32_t dev, uint32_t pred
   if (base && IsPlausibleGuestAddr(dev) && predication_select == 0u) {
     StoreGuestU32(base, dev + 13092u, 0u);
   }
-  bool first_time_for_value = false;
+  bool first_time_for_pair = false;
+  const bool log_diag = REXCVAR_GET(ssx_native_predication_diag);
+  const uint64_t key = (uint64_t(predication_select) << 32) | caller_lr;
   {
     std::lock_guard lock(diag_mutex_);
-    auto& cnt = predication_r4_counts_[predication_select];
-    first_time_for_value = (cnt == 0);
-    ++cnt;
+    ++predication_r4_counts_[predication_select];
+    ++predication_r4_lr_counts_[key];
+    if (log_diag) {
+      first_time_for_pair = predication_logged_pairs_.insert(key).second;
+    }
   }
-  if (first_time_for_value) {
+  if (first_time_for_pair) {
     if (predication_select == 0u) {
-      REXLOG_INFO("NativeRenderer [R8]: SetPredication observed r4=0x{:08X} (LR=0x{:08X})",
-                  predication_select, caller_lr);
+      REXLOG_INFO(
+          "NativeRenderer [R8]: SetPredication r4=0x{:08X} dev=0x{:08X} (LR=0x{:08X})",
+          predication_select, dev, caller_lr);
     } else {
       REXLOG_WARN(
-          "NativeRenderer [R8]: SetPredication observed NON-ZERO r4=0x{:08X} (LR=0x{:08X})!",
-          predication_select, caller_lr);
+          "NativeRenderer [R8]: SetPredication NON-ZERO r4=0x{:08X} dev=0x{:08X} (LR=0x{:08X})!",
+          predication_select, dev, caller_lr);
     }
   }
 }
@@ -1483,6 +1492,16 @@ void NativeRenderer::LogSummary() const {
         predication_r4_counts_.size());
     for (const auto& [val, count] : predication_r4_counts_) {
       REXLOG_INFO("  SetPredication r4=0x{:08X}: {} calls", val, count);
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> lr_counts(predication_r4_lr_counts_.begin(),
+                                                         predication_r4_lr_counts_.end());
+    std::sort(lr_counts.begin(), lr_counts.end(),
+              [](const auto& a, const auto& b) {
+                return a.second != b.second ? a.second > b.second : a.first < b.first;
+              });
+    for (const auto& [key, count] : lr_counts) {
+      REXLOG_INFO("  SetPredication r4=0x{:08X} LR=0x{:08X}: {} calls",
+                  uint32_t(uint64_t(key) >> 32), uint32_t(key), count);
     }
   }
   {

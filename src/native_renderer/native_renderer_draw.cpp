@@ -1193,7 +1193,8 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
     REXLOG_INFO(
         "draw f{} kind={} prim={} count={} host={} vs=0x{:016X} ps=0x{:016X} rt={}x{} fmt={} "
         "ds={} tex(vs={},ps={}) ps_tex0(fmt={},{}x{},fswz=0x{:X},hswz=0x{:X}) vp=({},{} {}x{}) "
-        "sc=({},{} {}x{}) mask=0x{:X} blend={}({}/{}/{} a:{}/{}/{}) depth={}/{} vfetch_up={}",
+        "sc=({},{} {}x{}) mask=0x{:X} blend={}({}/{}/{} a:{}/{}/{}) depth={}/{} vfetch_up={} "
+        "stencil={} dctl=0x{:08X} hiz=0x{:08X} vizq=0x{:08X} sref={} smask=0x{:02X} swmask=0x{:02X}",
         frame_index_, int(req.kind), uint32_t(req.prim), req.count, conv.host_index_count,
         vs.ucode_hash, ps.ucode_hash, color_rt ? color_rt->width : 0,
         color_rt ? color_rt->height : 0, color_rt ? color_rt->key.format : 99,
@@ -1203,7 +1204,11 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
         viewport_info.xy_extent[1], scissor_rect.offset.x, scissor_rect.offset.y,
         scissor_rect.extent.width, scissor_rect.extent.height, key.color_write_mask,
         key.blend_enable, key.blend[0], key.blend[1], key.blend[2], key.blend[3], key.blend[4],
-        key.blend[5], key.depth_test, key.depth_write, up_bytes);
+        key.blend[5], key.depth_test, key.depth_write, up_bytes,
+        key.stencil_test, regs[rex::graphics::XE_GPU_REG_RB_DEPTHCONTROL],
+        regs[rex::graphics::XE_GPU_REG_RB_HIZCONTROL],
+        regs[rex::graphics::XE_GPU_REG_PA_SC_VIZ_QUERY], stencil_front.stencilref,
+        stencil_front.stencilmask, stencil_front.stencilwritemask);
   }
   return DrawResult::kDone;
 }

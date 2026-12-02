@@ -144,11 +144,16 @@ Diagnostics (off by default): `--ssx_d3d_trace` (traces guest D3D9 API calls,
 histograms, shader blob counts, and dead-path checks, overwriting
 `ssx_d3d_trace.txt` next to the exe every 10 s and at exit),
 `--ssx_native_draw_log_frames=N` (with `--ssx_renderer=native`, logs every draw
-with its bound textures' fetch constants, clear, and resolve for `N` frames containing
-draws), `--ssx_native_draw_log_start_seconds=S` (starts that window at the first frame
-`S` seconds after the first guest swap instead of the first frame),
+with its bound textures' fetch constants, clear, resolve, and the raw
+`RB_DEPTHCONTROL` / `RB_HIZCONTROL` / `PA_SC_VIZ_QUERY` plus stencil ref/mask for `N`
+frames containing draws), `--ssx_native_draw_log_start_seconds=S` (starts that window
+at the first frame `S` seconds after the first guest swap instead of the first frame),
 `--ssx_native_draw_log_stride=K` (logs every `K`th frame of the window, so `N` logged
-frames span `N*K` frames), `--ssx_native_resolve_dump=<dir>` (during the draw-log
+frames span `N*K` frames), `--ssx_native_predication_diag` (with
+`--ssx_renderer=native`, logs `SetPredication` `r4` and its caller `LR` once per
+distinct pair; the shutdown summary always prints the per-`r4` and per-`LR` call
+counts),
+`--ssx_native_resolve_dump=<dir>` (during the draw-log
 window, reads back every resolve destination after its copy, logs per-channel float
 min/max/mean and writes it as a PNG clamped to [0, 1] into `<dir>`; stalls the GPU after
 each resolve),

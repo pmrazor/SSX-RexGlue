@@ -164,7 +164,7 @@ In `xenos` mode, every hook reduces to a single relaxed atomic branch (`!g_nativ
 | | `0x8232C158` | `BlockUntilIdle` | 0 | **Suppress orig** | Flushes & waits for queue 0 idle |
 | | `0x8232C350` / `0x8232C3B8` | `Resource_BlockUntilNotBusy` / `IsBusy` | 80 / 0 | **Suppress orig** | Checks/awaits resource fence at `r3+8` against host fence timeline |
 | | `0x823365E0` / `0x82336940` | `BlockOn` / `SignalAsyncResources` | 43,977 / 43,977 | **Suppress orig** | Synchronizes via host fence timeline instead of `PM4_WAIT_REG_MEM` |
-| | `0x82336430` | `FlushHiZStencil` | 111,178 | **Suppress orig (no-op)** | No-op on host GPU (prevents `PM4_EVENT_WRITE` ring traffic) |
+| | `0x82336430` | `FlushHiZStencil` | 111,178 | **Suppress orig (no-op)** | `r4=1` expands to `PM4_EVENT_WRITE` `TILE_FLUSH` (event 15), not a cull-mode toggle; no-op is safe because host render targets have no EDRAM tile cache (verified M3) |
 | **RT / Clear / Resolve** | `0x823286F0` | `CreateRT` / `CreateDS` | 30 | **Run orig + register** | `r3=w, r4=h, r5=fmt, r6=msaa, r7=pParams`; records EDRAM surface metadata |
 | | `0x82322EB8` | `SetRenderTarget` | 975,594 | **Run orig + mark dirty** | `r4=idx, r5=pSurface`; updates `dev+12816+4*idx` & `RB_COLOR_INFO` |
 | | `0x82323250` | `SetDepthStencilSurface` | 923,097 | **Run orig + mark dirty** | `r4=pSurface`; updates `dev+12832` & `RB_DEPTH_INFO`/`RB_DEPTHCONTROL` |
@@ -178,7 +178,7 @@ In `xenos` mode, every hook reduces to a single relaxed atomic branch (`!g_nativ
 | **Shaders & Input** | `0x8232D9A8` / `0x8232D5C8` | `CreateVertexShader` / `CreatePixelShader` | 872 / 829 | **Run orig + register** | `r3=pFunction`; indexes guest shader object → ucode + `XGMICROCODE` header + patch table. Header `+4`/`+8` = ucode blob offset/size; `+0x18` = offset of a program descriptor whose `+0`/`+4` give the Xenos program's offset/size inside the blob (non-zero when literal constants precede it, e.g. `0xC0`) |
 | | `0x8232DE30` | `CreateVertexDeclaration` | 51 | **Run orig + register** | `r3=pElements` (`D3DVERTEXELEMENT9[]` terminated by stream `0xFF`); hashes & caches layout |
 | | `0x8232DEB0` | `SetShaderGPRAllocation` | 908,583 | **Suppress orig (no-op)** | No-op on host GPU (prevents `SQ_GPR_MANAGEMENT` ring writes) |
-| | `0x823439F0` | `SetPredication` | 49,659 | **Suppress orig** | Prevents `PM4_SET_BIN_MASK_LO` ring writes; asserts `r4 == 0` *(verify M2)* |
+| | `0x823439F0` | `SetPredication` | 49,659 | **Suppress orig** | Writes `PM4_SET_BIN_MASK_LO`; the live 1×/frame caller `sub_8233CA20` passes `r4=0` but native bypasses it; non-zero bin-mask callers (`sub_823443B0` BeginTiling, `sub_82A7EA98`) were never hit in race probes (verified M3) |
 | **Constants** | `0x8234CA88` | `GpuLoadShaderConstantF` | 74,251,318 | **Suppress orig** | `r4=stage(0=VS,1=PS), r5=StartReg, r6=pData(VA), r7=Count`; byte-swap copy to host shadow bank |
 | | `0x8234C9F8` | `GpuBeginShaderConstantF` | 0 | **Suppress + warn** | Fallback returns scratch VA committed before next draw |
 | | `0x8232D170` / `0x8232D248` | `SetVertex` / `SetPixelShaderConstantF` | 1,960,988 / 0 | **Suppress orig** | `r4=StartReg, r5=pData, r6=Count`; byte-swap copy into same host shadow bank |
@@ -402,7 +402,14 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
   - Sub-rect `Resolve` (`pSourceRect`, `pDestPoint`) for the `1024×3072` 3-cascade shadow atlas and partial screen resolves.
   - **3D volume slice `Resolve`** (`128×128×256` `VK_IMAGE_TYPE_3D` snow-trail texture written slice-by-slice via `DestSliceOrFace` `r9`).
   - Verify full SCRAPE post-FX chain: `1120×584` 7e3 HDR → `560×292` 4×MSAA → `280×146` bloom mip pyramid (`0..8`) → `16×16` luminance adaptation → motion blur / displacement → `1280×720` final resolve.
-  - Verify `HiStencil` & `SetPredication` parity visually against `rexgpu-xenos`.
+  - **Verified (M3 race probes):** `FlushHiZStencil` only emits a `TILE_FLUSH` event, not a
+    cull mode. In race draw logs `RB_HIZCONTROL` is non-zero on 3131/3131 draws, but the
+    HiStencil control bits (bit 2 / bit 3) are set on only 4 draws each, and every draw
+    that sets either bit also has `RB_DEPTHCONTROL.stencil_enable=1`; the real stencil
+    func/ref/mask/ops are translated into the Vulkan pipeline. `PA_SC_VIZ_QUERY` is 0 on
+    every draw, and `SetPredication` is never invoked on the native path (the 1×/frame
+    `r4=0` call is inside bypassed `sub_8233CA20`; the non-zero bin-mask callers never
+    ran). No visual difference was found, so no renderer fix was needed.
 - **Exit criteria:**
   1. Complete a deterministic 2-minute race via input playback from helicopter drop-in through finish with 0 crashes, 0 hangs, 0 Vulkan validation errors, and 0 dead-path traps.
   2. Snow-trail carving, shadows, bloom, motion blur, HUD, and lighting match `rexgpu-xenos` across ≥5 race-frame captures (**SSIM ≥ 0.95**, no missing passes or corrupted volumes).
@@ -441,7 +448,7 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
 | **R5** | **CPU-written static buffers & 16 KiB host page false faults on macOS ARM64.** | Frame drops if dynamic allocations share a 16 KiB page with a watched texture. | Never watch dynamic buffers (`VB_Lock`/`IB_Lock` track them directly) or GPU-resident resolve targets; expose a `page_faults/sec` counter in M1/M4 trace stats. |
 | **R6** | **MoltenVK portability gaps** (`!imageViewFormatSwizzle`, `!shaderClipDistance`, `R16_UNORM` filtering, `maxStorageBufferRange`). | Broken colors or pipeline creation failures on macOS. | Rely on `SpirvShaderTranslator::Features(vulkan_device)` (already emits shader swizzles when `!imageViewFormatSwizzle`) and run an M1 macOS smoke test rather than waiting until M4. |
 | **R7** | **Unobserved game modes** (photo mode, tutorials, replays, DLC) hitting 0-count APIs (`BeginTiling`, `CreateQuery`, `GpuBeginShaderConstantF`, `MRT`, `expBias != 0`). | Missing geometry or crashes in untested modes. | Keep loud one-shot `REXLOG_ERROR` traps (with caller LR) on all 0-hit paths in native mode; implement `GpuBeginShaderConstantF` scratch fallback and `expBias` scaling proactively. |
-| **R8** | **`HiStencil` (`FlushHiZStencil` + states) and `SetPredication` (`0x823439F0`, 1×/frame) [Unverified].** | Visual divergence if HiStencil culling is used for a non-standard mask effect. | Log `SetPredication` `r4` values in M0 (expected `0`); compare HiStencil-heavy race frames against `rexgpu-xenos` in M3. |
+| **R8** | **`HiStencil` (`FlushHiZStencil` + states) and `SetPredication` (`0x823439F0`) [Verified M3].** | Visual divergence if HiStencil culling is used for a non-standard mask effect. | **Verified safe in race probes:** `FlushHiZStencil` is only a `TILE_FLUSH` event, not a cull mode. In race draw logs `RB_HIZCONTROL` is non-zero on 3131/3131 draws, but the HiStencil control bits (bit 2 / bit 3) are set on only 4 draws each, and every draw that sets either bit also has `RB_DEPTHCONTROL.stencil_enable=1`; the real stencil func/ref/mask/ops are translated to `VkPipelineDepthStencilStateCreateInfo` plus dynamic stencil state. `PA_SC_VIZ_QUERY` is 0 on every draw, and `SetPredication` is never called on the native path (the 1×/frame `r4=0` call is inside bypassed `sub_8233CA20`; non-zero bin-mask callers in `sub_823443B0`/`sub_82A7EA98` never ran; `distinct_SetPredication_r4=0`, `dead_path_hits=0`). No fix needed; if a future mode hits non-zero `r4`, run with `--ssx_native_predication_diag`. |
 
 ---
 
