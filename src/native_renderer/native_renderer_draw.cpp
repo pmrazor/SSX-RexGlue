@@ -48,6 +48,27 @@ inline float LoadGuestF32(uint8_t* base, uint32_t addr) noexcept {
   return std::bit_cast<float>(LoadGuestU32(base, addr));
 }
 
+// Guest texture extent from a fetch constant. The size_* fields of a fetch constant are
+// dimension-specific: reading size_2d from a 3D fetch constant prints garbage (and hides
+// which volume slice a resolve targets), so decode the right union member here.
+struct FetchExtent {
+  uint32_t width;
+  uint32_t height;
+  uint32_t depth;
+};
+
+inline FetchExtent GetFetchExtent(const xenos::xe_gpu_texture_fetch_t& fetch) noexcept {
+  switch (fetch.dimension) {
+    case xenos::DataDimension::k1D:
+      return {fetch.size_1d.width + 1u, 1u, 1u};
+    case xenos::DataDimension::k3D:
+      return {fetch.size_3d.width + 1u, fetch.size_3d.height + 1u, fetch.size_3d.depth + 1u};
+    default:
+      return {fetch.size_2d.width + 1u, fetch.size_2d.height + 1u,
+              fetch.size_2d.stack_depth + 1u};
+  }
+}
+
 // Guest virtual (0xA0000000+ / 0xE0000000+) or physical address -> physical.
 inline uint32_t GuestToPhysical(uint32_t addr) noexcept {
   return (addr & 0x1FFFFFFFu) + (((addr >> 20) >= 0xE00u) ? 0x1000u : 0u);
@@ -509,12 +530,13 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
           texture_manager_->ResolveFetchConstant(fetch, cmd, open_submission_, &fetch_diag);
       ++perf_.texture_bindings;
       if (log_draw) {
+        const FetchExtent extent = GetFetchExtent(fetch);
         REXLOG_INFO(
-            "  tex {} fc{} base=0x{:08X} fmt={} dim={} {}x{} mips={} exp_adj={} signs={}{}{}{} "
+            "  tex {} fc{} base=0x{:08X} fmt={} dim={} {}x{}x{} mips={} exp_adj={} signs={}{}{}{} "
             "swz=0x{:X} pitch={} mip_addr=0x{:05X} mip_min={} tiled={} packed={} stacked={} "
             "-> {} host_fmt={}",
             s ? "ps" : "vs", tb.fetch_constant, fetch.base_address << 12, uint32_t(fetch.format),
-            uint32_t(fetch.dimension), fetch.size_2d.width + 1, fetch.size_2d.height + 1,
+            uint32_t(fetch.dimension), extent.width, extent.height, extent.depth,
             fetch.mip_max_level, int32_t(fetch.exp_adjust), uint32_t(fetch.sign_x),
             uint32_t(fetch.sign_y), uint32_t(fetch.sign_z), uint32_t(fetch.sign_w),
             fetch.swizzle, uint32_t(fetch.pitch), uint32_t(fetch.mip_address),
@@ -1439,6 +1461,7 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
       } else {
         const xenos::xe_gpu_texture_fetch_t fetch =
             TextureManager::ReadFetchConstantFromD3DTexture(base, dest_texture);
+        const FetchExtent fetch_extent = GetFetchExtent(fetch);
         EndRenderingLocked();
         VkCommandBuffer cmd = slots_[current_slot_].cmd;
         // EDRAM aliasing: transfer any newer overlapping tiles into `src`, or resolve directly
@@ -1497,12 +1520,12 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
             (!ok && warned_keys_.insert(0x400000000ull | flags).second)) {
           REXLOG_INFO(
               "resolve f{} flags=0x{:X} src={} {}x{} rect=({},{})-({},{}) dst_pt=({},{}) "
-              "dest=0x{:08X} {}x{} fmt={} level={} slice={} base=0x{:08X} pitch={} "
+              "dest=0x{:08X} {}x{}x{} fmt={} level={} slice={} base=0x{:08X} pitch={} "
               "mip_addr=0x{:05X} mips={}-{} "
               "{}-> {}",
               frame_index_, flags, is_depth ? "DS" : "RT", src->guest_width, src->guest_height,
-              gx1, gy1, gx2, gy2, dx, dy, dest_texture, fetch.size_2d.width + 1,
-              fetch.size_2d.height + 1, uint32_t(fetch.format), level, slice,
+              gx1, gy1, gx2, gy2, dx, dy, dest_texture, fetch_extent.width, fetch_extent.height,
+              fetch_extent.depth, uint32_t(fetch.format), level, slice,
               fetch.base_address << 12,
               uint32_t(fetch.pitch), uint32_t(fetch.mip_address), uint32_t(fetch.mip_min_level),
               uint32_t(fetch.mip_max_level), copy_src != src ? "(1x EDRAM alias) " : "",

@@ -471,6 +471,9 @@ class TextureManager {
       resolve_failure_signatures_;
 
   bool dump_enabled_ = false;
+  // Any readback path (texture dump or resolve dump) needs TRANSFER_SRC on the images it
+  // reads, so image creation must know about it up front.
+  bool readback_enabled_ = false;
   bool dump_dir_created_ = false;
   std::filesystem::path dump_dir_;
   std::unordered_set<TextureKey, TextureKey::Hasher> dumped_keys_;

@@ -27,8 +27,11 @@ shot globe_late
 press A
 wait 6
 shot wt_tutorial1
+# wt_tutorial2 is a region-transition animation; 6 s after the press it is still
+# mid-wipe and xenos/native capture different transition phases. Wait long enough
+# for the transition to settle (the other checkpoints keep their waits).
 press A
-wait 6
+wait 12
 shot wt_tutorial2
 
 # Last tutorial page -> intro cutscene (in-engine 3D)

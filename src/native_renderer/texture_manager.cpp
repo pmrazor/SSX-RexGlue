@@ -27,6 +27,9 @@ REXCVAR_DEFINE_STRING(
     ssx_native_texture_dump, "", "SSX",
     "Directory to dump mip 0 of the first 64 distinct textures as PNGs in --ssx_renderer=native "
     "mode.");
+// Defined in native_renderer.cpp; resolve dumping also reads textures back, so image creation
+// must reserve TRANSFER_SRC usage for it.
+REXCVAR_DECLARE(std::string, ssx_native_resolve_dump);
 
 REXCVAR_DEFINE_BOOL(
     ssx_native_texture_watch, true, "SSX",
@@ -699,6 +702,7 @@ bool TextureManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
 
   const std::string dump_path = REXCVAR_GET(ssx_native_texture_dump);
   dump_enabled_ = !dump_path.empty();
+  readback_enabled_ = dump_enabled_ || !REXCVAR_GET(ssx_native_resolve_dump).empty();
   dump_dir_ = dump_enabled_ ? std::filesystem::path(dump_path) : std::filesystem::path{};
 
   vma_allocator_ = rex::ui::vulkan::CreateVmaAllocator(vulkan_device_, true);
@@ -1812,7 +1816,7 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
   image_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
   image_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-  if (dump_enabled_ && supports_transfer_src) {
+  if (readback_enabled_ && supports_transfer_src) {
     image_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   }
   image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
