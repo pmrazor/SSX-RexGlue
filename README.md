@@ -42,12 +42,13 @@ hooked and rendered directly with Vulkan. The goal is much better performance
 |---|---|
 | M0 infrastructure (mode switch, `NativeGraphicsSystem`, present path, fence timeline) | Done |
 | M1 UI: intro videos, menus, Scaleform UI and text render natively at 120 fps on Windows | Done |
-| M2 3D scenes in menus | Next |
-| M3 races (post-processing, resolves, snow-trail volume) | Not started |
-| M4 performance, resolution scaling and macOS validation | Not started |
+| M2 3D scenes in menus | Done |
+| M3 races (post-processing, resolves, snow-trail volume) | Done (a full race runs natively; output is ~1-3/255 brighter than xenos) |
+| M4 performance, resolution scaling and macOS validation | Next |
 
-**Races are not drawn yet in native mode, and native mode is untested on macOS.**
-It is for development only; the `xenos` path remains the default.
+Native mode renders the whole game on Windows (races at ~110 fps uncapped at 1x on an
+RTX 4070), but it is not validated on macOS yet and still renders at 1x only. It is for
+development; the `xenos` path remains the default.
 
 Why it is feasible: the game uses a clean, statically linked `d3d9` layer, and
 runtime traces (`--ssx_d3d_trace`) showed no command buffers or memexport.
@@ -271,9 +272,9 @@ SSX(2012, Xbox 360)를 rexglue-sdk로 정적 리컴파일한 Windows 네이티�
    렌더링합니다. 특히 macOS 성능과 고해상도 개선이 목표입니다. 설계는
    `docs/native-renderer.md`를 참고하세요. M0(기반)과 M1(UI: 인트로 영상, 메뉴,
    Scaleform UI, 텍스트를 Windows에서 120fps로 네이티브 렌더링)은 완료,
-   M2(메뉴의 3D 장면)가 다음 단계이고 M3(레이스), M4(성능/해상도 스케일링/macOS
-   검증)는 아직 시작하지 않았습니다. **네이티브 모드에서는 아직 레이스가 그려지지
-   않고 macOS에서도 검증되지 않았으므로 개발용입니다.** 기본값은 xenos 경로입니다.
+   M2(메뉴의 3D 장면)와 M3(레이스)도 완료했습니다. 다음은 M4(성능/해상도
+   스케일링/macOS 검증)입니다. **네이티브 모드는 아직 1x 해상도만 지원하고
+   macOS에서 검증되지 않았으므로 개발용입니다.** 기본값은 xenos 경로입니다.
 
 - `play_1x_120fps.bat`: 기본 해상도, 120fps 안정
 - `play_qhd.bat`: 2배 해상도(QHD), 레이스 약 70~90fps
