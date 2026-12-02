@@ -1,6 +1,6 @@
 # SSX (2012) — rexglue static recompilation
 
-[![Play Video](https://img.youtube.com/vi/cT2P-EIpZzY/0.jpg)](https://www.youtube.com/watch?v=cT2P-EIpZzY)
+[![Play Video](https://img.youtube.com/vi/vwbwY8731oA/0.jpg)](https://www.youtube.com/watch?v=vwbwY8731oA)
 
 A native Windows build of **SSX** (Xbox 360, 2012), made by
 statically recompiling the game's PowerPC code to C++ with
