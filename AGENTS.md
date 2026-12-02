@@ -91,6 +91,10 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_texture_watch`,
   `--ssx_native_texture_stats`, `--ssx_native_texture_fetch_diag`,
   `--ssx_native_vs_patch_test`, `--ssx_native_perf_stats`,
+  `--ssx_scene_full_res` (default `false`; guest-code patch remapping the 3D scene
+  size from mode 4 = 1120x584 to mode 1 = 1280x720, applies to both renderers;
+  in races a base-1440 full-res depth overflows the 2048-tile EDRAM by 112 tiles,
+  so keep it off until that target is relocated),
   `--ssx_native_anisotropic_override` (default 3 = 4x, mirrors the SDK's `anisotropic_override`,
   which only exists in the xenos plugin), `--ssx_auto_script`, `--ssx_auto_out_dir`,
   `--ssx_auto_seconds`, `--ssx_auto_menu_seconds`, `--ssx_auto_shot_every`.
@@ -212,6 +216,12 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   - `sub_83047120`: fixed-rate thread loop; `sub_83046C48` is its interval check
     (used to cap the render loop).
   - `sub_83046110`: `mfvscr` stub.
+  - `sub_82FB6120`: 3D scene size table selected by `r4` (mode 1 = 1280x720,
+    2 = 1280x646, 3 = 1200x720, 4 = 1120x584, 5 = 1120x576, 6 = 1040x585,
+    7 = 1024x576, 8/default = caller fallback or 1280x720); `r7`/`r8` receive
+    width/height. `sub_82FB6968` is its only caller and hardcodes mode 4.
+  - `sub_82FB69D8`: derives the 1/width, 1/height shader constants from
+    `this+40`/`this+44` (the fields `sub_82FB6120` fills).
 
 ## SDK changes
 

@@ -402,6 +402,7 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
   - Sub-rect `Resolve` (`pSourceRect`, `pDestPoint`) for the `1024×3072` 3-cascade shadow atlas and partial screen resolves.
   - **3D volume slice `Resolve`** (`128×128×256` `VK_IMAGE_TYPE_3D` snow-trail texture written slice-by-slice via `DestSliceOrFace` `r9`).
   - Verify full SCRAPE post-FX chain: `1120×584` 7e3 HDR → `560×292` 4×MSAA → `280×146` bloom mip pyramid (`0..8`) → `16×16` luminance adaptation → motion blur / displacement → `1280×720` final resolve.
+  - **Scene resolution patch (`--ssx_scene_full_res`, default off):** `sub_82FB6120` is the guest scene-size table; its only caller `sub_82FB6968` hardcodes mode 4 (`1120×584`), which the final composite upscales into `1280×720`. The cvar remaps mode 4 to mode 1 (`1280×720`) in the guest, so both `--ssx_renderer=native` and xenos see the larger scene; the half-res post-FX surfaces follow (`560×292` → `640×360`, `280×146` → `320×180`). Known blocker: races also create a full-res 1× depth at base 1440; at `1280×720` it needs 720 tiles (`[1440..2160)`) and wraps 112 tiles into the base-0 scene color, overcommitting EDRAM and producing UNHANDLED color/depth aliases, so the cvar defaults to off.
   - **Verified (M3 race probes):** `FlushHiZStencil` only emits a `TILE_FLUSH` event, not a
     cull mode. In race draw logs `RB_HIZCONTROL` is non-zero on 3131/3131 draws, but the
     HiStencil control bits (bit 2 / bit 3) are set on only 4 draws each, and every draw

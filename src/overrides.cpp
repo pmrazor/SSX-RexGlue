@@ -20,12 +20,29 @@ REXCVAR_DEFINE_INT32(ssx_render_fps, 60, "SSX",
                      "Render loop rate in Hz (the game ships with 60). 0 removes the cap. "
                      "Flips still follow guest vblanks, so also raise video_mode_refresh_rate "
                      "(the game flips every 2nd vblank unless ssx_present_interval is set).");
+REXCVAR_DEFINE_BOOL(ssx_scene_full_res, false, "SSX",
+                    "Render the 3D scene at the full 1280x720 output size instead of the game's "
+                    "1120x584 (remaps sub_82FB6120 mode 4 to mode 1; applies to both renderers).");
 
 // sub_83046110 reads VSCR via mfvscr (unimplemented in codegen) and returns
 // the NJ (non-Java / denormal flush) bit. Xenon runs with NJ set.
 REX_HOOK_RAW(sub_83046110) {
   (void)base;
   ctx.r3.u64 = 1;
+}
+
+// sub_82FB6968 (the sole caller of sub_82FB6120) hardcodes mode 4, which makes
+// the game render its 3D scene at 1120x584 and upscale it into the 1280x720
+// output. Remap mode 4 to mode 1 (1280x720) so the scene is rendered 1:1.
+// The hook is on the table lookup rather than the caller so the patch also
+// covers any future/alternate mode-4 caller and stays a pure guest-code change
+// (works with --ssx_renderer=native and xenos alike).
+REX_EXTERN(__imp__sub_82FB6120);
+REX_HOOK_RAW(sub_82FB6120) {
+  if (REXCVAR_GET(ssx_scene_full_res) && ctx.r4.u32 == 4) {
+    ctx.r4.u64 = 1;
+  }
+  __imp__sub_82FB6120(ctx, base);
 }
 
 // sub_8233D770 is the game's present wrapper (sole caller of VdSwap). Feed the
