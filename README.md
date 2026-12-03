@@ -135,6 +135,8 @@ An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it)
 | `--ssx_scene_full_res` | Guest-code patch (both renderers): render the 3D scene at the full 1280x720 output size instead of the game's 1120x584 (remaps `sub_82FB6120` mode 4 to mode 1), so post-FX starts from the full resolution rather than an upscale; costs more EDRAM/GPU (default `false`) |
 | `--ssx_native_anisotropic_override=N` | In `--ssx_renderer=native` mode, forced anisotropic filtering for mipmapped bilinear/trilinear textures, matching the SDK's `anisotropic_override` used by the xenos renderer (`-1` = game setting, `0` = off, `1`..`5` = 1x..16x; default `3` = 4x like xenos) |
 | `--ssx_native_draws=false` | In `--ssx_renderer=native` mode, skip recording guest draws and clears (M0 clear-only fallback) |
+| `--ssx_native_shader_cache=false` | In `--ssx_renderer=native` mode, disable the persistent shader/pipeline cache (default `true`: records the shader translations and pipelines the game used, re-creates them on worker threads at the next start so first-use hitches disappear, and keeps a `VkPipelineCache` on disk) |
+| `--ssx_native_shader_cache_dir=<dir>` | Directory of that cache (default empty = `<cache_root>/native_vulkan`, i.e. `Documents\ssx\cache\native_vulkan` on Windows and `~/.local/share/ssx/cache/native_vulkan` on Linux/macOS; the SDK's `--cache_root` moves it as well). Deleting the directory is always safe |
 | `--ssx_render_fps=N` | Game render loop rate (game default 60, `0` = uncapped) |
 | `--ssx_present_interval=N` | Guest vblanks per flip (game default 2) |
 | `--video_mode_refresh_rate=N` | Guest refresh rate; frames ≤ rate / interval (240 → 120 fps) |
@@ -186,8 +188,9 @@ rate, draws per frame, guest-thread µs per draw inside the native draw hooks, �
 spent in those hooks, and a per-stage breakdown — state decode, shader resolve, textures,
 samplers, descriptors, vertex/index conversion, constant packing/upload, pipeline lookup,
 EDRAM/render-target begin, Vulkan command recording, mutex wait, clears, resolves, swap and
-fence waits; off by default, every accumulator is behind a cached bool so the measured
-build is unaffected when it is off),
+fence waits, plus guest-thread shader translations / shader modules / pipeline creations
+with their ms, pre-warm hits and the worst frame time of each second; off by default, every
+accumulator is behind a cached bool so the measured build is unaffected when it is off),
 `--ssx_native_vs_patch_test` (with `--ssx_renderer=xenos`, verifies byte-for-byte
 parity between the host vertex-fetch/interpolator patcher and guest `d3d9.lib` across
 all draws, reporting match/mismatch counts at shutdown and in `ssx_d3d_trace.txt`),

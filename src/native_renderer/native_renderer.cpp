@@ -18,6 +18,7 @@
 
 #include "native_renderer/native_graphics_system.h"
 #include "native_renderer/shader_manager.h"
+#include "native_renderer/shader_storage.h"
 #include "native_renderer/vk_extra_functions.h"
 
 REXCVAR_DEFINE_INT32(ssx_native_draw_log_frames, 0, "SSX",
@@ -515,6 +516,49 @@ bool NativeRenderer::CreatePresentPipeline() {
   return true;
 }
 
+void NativeRenderer::InitializeShaderStorage(const std::filesystem::path& cache_root) {
+  std::lock_guard lock(gpu_mutex_);
+  if (!initialized_ || !pipeline_cache_) {
+    return;
+  }
+  const std::string& dir_cvar = REXCVAR_GET(ssx_native_shader_cache_dir);
+  std::filesystem::path dir;
+  if (!dir_cvar.empty()) {
+    dir = dir_cvar;
+  } else if (!cache_root.empty()) {
+    dir = cache_root / "native_vulkan";
+  }
+  if (dir.empty()) {
+    REXLOG_INFO("NativeRenderer: no cache directory; persistent shader cache disabled");
+    return;
+  }
+  ShaderStorage::Get().Start(dir, vulkan_device_, pipeline_cache_.get(), render_scale_);
+}
+
+void NativeRenderer::FlushForExit() {
+  if (exit_flushed_.exchange(true)) {
+    return;
+  }
+  uint64_t worst_ns, slow_frames, hitch_frames;
+  {
+    std::lock_guard lock(gpu_mutex_);
+    worst_ns = run_worst_frame_ns_;
+    slow_frames = run_slow_frames_;
+    hitch_frames = run_hitch_frames_;
+  }
+  const GuestCreationSnapshot c = GuestCreationSnapshot::Take();
+  REXLOG_INFO(
+      "NativeRenderer creation summary (guest thread): translations={} ({:.1f} ms), "
+      "shader modules={} ({:.1f} ms), pipelines={} ({:.1f} ms); pre-warm hits: "
+      "translations={} pipelines={}; worst frame={:.1f} ms, frames >20 ms={}, hitch frames "
+      "(>50 ms with creation work)={}",
+      c.translations, double(c.translate_ns) * 1e-6, c.modules, double(c.module_ns) * 1e-6,
+      c.pipelines, double(c.pipeline_ns) * 1e-6, c.prewarm_shader_hits, c.prewarm_pipeline_hits,
+      double(worst_ns) * 1e-6, slow_frames, hitch_frames);
+  // Joins the pre-warm workers (they touch ShaderManager / PipelineCache) and saves.
+  ShaderStorage::Get().Stop();
+}
+
 void NativeRenderer::Shutdown() {
   {
     std::lock_guard async_lock(async_mutex_);
@@ -522,6 +566,7 @@ void NativeRenderer::Shutdown() {
   }
   async_cv_.notify_all();
 
+  FlushForExit();
   ShaderManager::Get().Shutdown();
 
   std::lock_guard lock(gpu_mutex_);
@@ -1442,6 +1487,34 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
       }
     }
   }
+  {
+    // Swap-to-swap frame time and per-frame shader / pipeline creation (hitch log).
+    const uint64_t now_ns = PerfNowNs();
+    if (perf_last_swap_ns_ != 0) {
+      const uint64_t frame_ns = now_ns - perf_last_swap_ns_;
+      perf_worst_frame_ns_ = std::max(perf_worst_frame_ns_, frame_ns);
+      run_worst_frame_ns_ = std::max(run_worst_frame_ns_, frame_ns);
+      if (frame_ns > 20000000ull) {
+        ++perf_slow_frames_;
+        ++run_slow_frames_;
+      }
+      const GuestCreationSnapshot c = GuestCreationSnapshot::Take();
+      const GuestCreationSnapshot d = c - frame_last_creation_;
+      frame_last_creation_ = c;
+      if (frame_ns > 50000000ull && d.total_ns() != 0) {
+        ++run_hitch_frames_;
+        REXLOG_INFO(
+            "NativeRenderer hitch: frame {} took {:.1f} ms, creation {:.1f} ms (translations={} "
+            "{:.1f} ms, modules={} {:.1f} ms, pipelines={} {:.1f} ms)",
+            swap_count_.load(std::memory_order_relaxed), double(frame_ns) * 1e-6,
+            double(d.total_ns()) * 1e-6, d.translations, double(d.translate_ns) * 1e-6,
+            d.modules, double(d.module_ns) * 1e-6, d.pipelines, double(d.pipeline_ns) * 1e-6);
+      }
+    } else {
+      frame_last_creation_ = GuestCreationSnapshot::Take();
+    }
+    perf_last_swap_ns_ = now_ns;
+  }
   frame_draws_ = 0;
   if (perf_on_) {
     perf_.stage_ns[size_t(PerfStage::kSwap)].fetch_add(PerfNowNs() - swap_enter_ns,
@@ -1578,6 +1651,19 @@ void NativeRenderer::PerfReportLocked() {
   perf_last_ib_hits_ = ib_hits;
   perf_last_ib_lookups_ = ib_lookups;
   perf_.vertex_streams = perf_.vertex_range_streams = perf_.vertex_full_bytes = 0;
+
+  const GuestCreationSnapshot creation = GuestCreationSnapshot::Take();
+  const GuestCreationSnapshot cd = creation - perf_last_creation_;
+  perf_last_creation_ = creation;
+  REXLOG_INFO(
+      "NativeRenderer perf: create translate={} ({:.2f} ms) modules={} ({:.2f} ms) "
+      "pipelines={} ({:.2f} ms) prewarm_hits(shaders={} pipelines={}) worst_frame={:.2f} ms "
+      "frames>20ms={}",
+      cd.translations, double(cd.translate_ns) * 1e-6, cd.modules, double(cd.module_ns) * 1e-6,
+      cd.pipelines, double(cd.pipeline_ns) * 1e-6, cd.prewarm_shader_hits,
+      cd.prewarm_pipeline_hits, double(perf_worst_frame_ns_) * 1e-6, perf_slow_frames_);
+  perf_worst_frame_ns_ = 0;
+  perf_slow_frames_ = 0;
 
   perf_.draw_hook_ns = 0;
   perf_.draw_calls = 0;

@@ -31,7 +31,8 @@
 | `src/native_renderer/physical_write_watcher.h` | Shared guest physical-memory write watch (`PhysicalWriteWatcher`): one invalidation callback, 4 KiB page / 256 KiB block write epochs checked lock-free by the texture and buffer caches |
 | `src/native_renderer/render_target_manager.{h,cpp}` | Host color and depth/stencil EDRAM render target image cache (`RenderTargetManager`; 2048-tile EDRAM range/ownership tracker, one-shot alias pair logging and shutdown summary, host-side color/depth 1x↔MSAA and same-layout format-reinterpretation ownership transfers via `--ssx_native_edram_transfers`, and `FindNewerColorAlias` for 1x→MSAA color resolve blits) |
 | `src/native_renderer/alias_transfer_shaders.h` | Precompiled SPIR-V fullscreen vertex shader and 1x/MSAA color, depth, and stencil-bit fragment shaders for `RenderTargetManager` EDRAM ownership transfers |
-| `src/native_renderer/pipeline_cache.{h,cpp}` | Descriptor set/pipeline layouts, SPIR-V `VkShaderModule`, `VkSampler`, and graphics `VkPipeline` cache |
+| `src/native_renderer/pipeline_cache.{h,cpp}` | Descriptor set/pipeline layouts, SPIR-V `VkShaderModule` (de-duplicated by SPIR-V hash), `VkSampler`, and graphics `VkPipeline` cache (backed by a `VkPipelineCache`; `StablePipelineKey` run-independent pipeline identity, pre-warmed pipeline map adopted on the first draw-path miss, `GuestCreationStats` guest-thread translation/module/pipeline counters) |
+| `src/native_renderer/shader_storage.{h,cpp}` | Persistent shader/pipeline cache and startup pre-warm (`ShaderStorage`, `--ssx_native_shader_cache`, `--ssx_native_shader_cache_dir`): records translated guest ucode + modification values and created pipelines in `shaders.bin`, saves the `VkPipelineCache` as `pipelines.vkc` (device/driver/UUID-checked), re-translates and re-creates them on worker threads from `InitializeShaderStorage` before the guest starts; atomic saves every 30 s when dirty and at shutdown |
 | `src/native_renderer/vk_extra_functions.h` | Extra device-level Vulkan functions (`vkCmdCopyImage`, `vkCmdBlitImage`, `vkCmdResolveImage`, `vkCmdClearDepthStencilImage`) |
 | `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, image cache with physical-memory write-watch invalidation of CPU-written textures (`--ssx_native_texture_watch`, `--ssx_native_texture_stats`, `--ssx_native_texture_fetch_diag`), color and depth resolve copies (incl. EDRAM-alias 2:1 sample downsample blits) with failure breakdown, `--ssx_native_texture_dump` PNG readback test, `--ssx_native_resolve_dump` resolve readback) |
 | `src/native_renderer/shader_manager.{h,cpp}` | Guest VS/PS/VDecl registry, host XDK vfetch/interpolator patcher, `SpirvShaderTranslator` SPIR-V cache, `--ssx_native_shader_test` & `--ssx_native_vs_patch_test` |
@@ -91,6 +92,10 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_texture_watch`,
   `--ssx_native_texture_stats`, `--ssx_native_texture_fetch_diag`,
   `--ssx_native_vs_patch_test`, `--ssx_native_perf_stats`,
+  `--ssx_native_shader_cache` (default `true`; persistent shader/pipeline cache + pre-warm),
+  `--ssx_native_shader_cache_dir` (default empty = `<cache_root>/native_vulkan`, i.e.
+  `Documents/ssx/cache/native_vulkan` on Windows, `~/.local/share/ssx/cache/native_vulkan`
+  elsewhere; the SDK's `--cache_root` moves it too),
   `--ssx_scene_full_res` (default `false`; guest-code patch remapping the 3D scene
   size from mode 4 = 1120x584 to mode 1 = 1280x720, applies to both renderers;
   in races a base-1440 full-res depth overflows the 2048-tile EDRAM by 112 tiles,
@@ -187,6 +192,14 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
      `other` (draw-hook time not charged to a named stage). A fourth line reports vertex
      streams/frame (and how many copied only the referenced index range), the whole-buffer
      equivalent and VB/IB/texture lock notifications.
+  4. `create translate=N (ms) modules=N (ms) pipelines=N (ms) prewarm_hits(...)
+     worst_frame=ms frames>20ms=N`: guest-thread SPIR-V translations (incl. ucode analysis),
+     `vkCreateShaderModule` and `vkCreateGraphicsPipelines` in that second, translations /
+     pipelines taken from the pre-warm instead, and the worst swap-to-swap frame time.
+- Independently of the cvar, every frame over 50 ms that did creation work logs a
+  `NativeRenderer hitch:` line, and shutdown logs `NativeRenderer creation summary` (run
+  totals, worst frame, frames > 20 ms). The pre-warm logs `ShaderStorage: pre-warm done ...`.
+  Cold vs warm cache comparison: delete the cache directory, run, then run again.
 - Measurement recipe (automated run; the helicopter interior at ~55-90 s settles at
   ~150-170 draws/frame, the race after ~90 s at ~1000+):
   `tools\run_ssx_auto.ps1 -Seconds 150 -MenuSeconds 200 -ExtraArgs "--ssx_renderer=native --ssx_present_interval=1 --video_mode_refresh_rate=480 --ssx_native_perf_stats=true --log_file=<out>\run.log"`.

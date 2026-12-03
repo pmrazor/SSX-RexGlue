@@ -14,6 +14,10 @@
 /tools/dangling.txt
 /tools/missing_filtered.txt
 
+# Native renderer shader cache, if --cache_root / --ssx_native_shader_cache_dir points here
+# (the default is under the user data folder, outside the repo)
+/cache/
+
 # Logs
 *.log
 

@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -57,6 +58,12 @@ class NativeRenderer {
                   rex::ui::vulkan::VulkanPresenter* presenter);
   void SetMemory(rex::memory::Memory* memory);
   void Shutdown();
+  // Persistent shader cache (shader_storage.h): called by NativeGraphicsSystem's
+  // InitializeShaderStorage before the guest's main thread starts.
+  void InitializeShaderStorage(const std::filesystem::path& cache_root);
+  // Logs the guest-thread creation summary and stops / saves the shader cache (once). The
+  // window close path hard-exits the process, so SsxApp calls this before closing.
+  void FlushForExit();
 
   // Device creation hook callback (captures HAL D3DDevice* and initial fence state).
   void OnCreateDevice(uint8_t* base, uint32_t device_addr);
@@ -432,6 +439,17 @@ class NativeRenderer {
   uint64_t perf_last_vb_lookups_ = 0;
   uint64_t perf_last_ib_hits_ = 0;
   uint64_t perf_last_ib_lookups_ = 0;
+  // Swap-to-swap frame times (perf window and whole run) and guest-thread shader /
+  // pipeline creation deltas per perf window and per frame (hitch log).
+  uint64_t perf_last_swap_ns_ = 0;
+  uint64_t perf_worst_frame_ns_ = 0;
+  uint64_t perf_slow_frames_ = 0;
+  uint64_t run_worst_frame_ns_ = 0;
+  uint64_t run_slow_frames_ = 0;
+  uint64_t run_hitch_frames_ = 0;
+  GuestCreationSnapshot perf_last_creation_{};
+  GuestCreationSnapshot frame_last_creation_{};
+  std::atomic<bool> exit_flushed_{false};
   uint64_t frame_draws_ = 0;
   uint64_t frame_index_ = 0;
   // Draw-log window start (--ssx_native_draw_log_start_seconds); UINT64_MAX until reached.

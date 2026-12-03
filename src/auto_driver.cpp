@@ -629,6 +629,9 @@ void AutoRunner::Run(rex::Runtime* runtime, rex::ui::Window* window) {
     expected_stop = stop_requested_;
   }
   if (!expected_stop && window) {
+    if (before_close_) {
+      before_close_();
+    }
     REXLOG_INFO("AutoRunner: requesting clean window close");
     auto alive = alive_;
     window->app_context().CallInUIThreadDeferred([alive, window]() {

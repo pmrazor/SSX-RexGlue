@@ -23,6 +23,10 @@
 #include <rex/memory/utils.h>
 #include <rex/string/buffer.h>
 
+#include "native_renderer/perf_stats.h"
+#include "native_renderer/pipeline_cache.h"
+#include "native_renderer/shader_storage.h"
+
 namespace ssx::native {
 
 namespace {
@@ -979,21 +983,68 @@ ShaderManager::CachedSpirvEntry* ShaderManager::GetOrAnalyzeShaderLocked(
     return nullptr;
   }
 
+  const uint64_t t0 = PerfNowNs();
   CachedSpirvEntry entry;
   entry.shader = std::make_unique<rex::graphics::SpirvShader>(
       type, ucode_hash, words_host.data(), words_host.size(), std::endian::native);
   rex::string::StringBuffer disasm_buf;
   entry.shader->AnalyzeUcode(disasm_buf);
+  entry.scale_x = cache_key.scale_x;
+  entry.scale_y = cache_key.scale_y;
   auto [it, _] = analyzed_shaders_.emplace(cache_key, std::move(entry));
+  GuestCreation().translate_ns.fetch_add(PerfNowNs() - t0, std::memory_order_relaxed);
   return &it->second;
+}
+
+void ShaderManager::AdoptPrewarmedShader(
+    rex::graphics::xenos::ShaderType type, uint64_t ucode_hash, uint32_t scale_x,
+    uint32_t scale_y, std::unique_ptr<rex::graphics::SpirvShader> shader,
+    std::vector<std::pair<uint64_t, std::vector<uint32_t>>> spirv_by_mod) {
+  if (!shader || spirv_by_mod.empty()) {
+    return;
+  }
+  const ShaderCacheKey cache_key{ucode_hash, type, static_cast<uint8_t>(scale_x ? scale_x : 1u),
+                                 static_cast<uint8_t>(scale_y ? scale_y : 1u)};
+  std::lock_guard lock(mutex_);
+  if (!vulkan_device_) {
+    return;
+  }
+  auto it = analyzed_shaders_.find(cache_key);
+  if (it == analyzed_shaders_.end()) {
+    CachedSpirvEntry entry;
+    entry.shader = std::move(shader);
+    entry.scale_x = cache_key.scale_x;
+    entry.scale_y = cache_key.scale_y;
+    for (auto& [mod, words] : spirv_by_mod) {
+      entry.prewarmed_mods.insert(mod);
+      entry.spirv_by_mod.emplace(mod, std::move(words));
+    }
+    analyzed_shaders_.emplace(cache_key, std::move(entry));
+    return;
+  }
+  // The draw path analyzed this shader first. Its SpirvShader only has texture / sampler
+  // bindings after one successful translation; without one, leave the entry alone.
+  CachedSpirvEntry& entry = it->second;
+  if (entry.spirv_by_mod.empty()) {
+    return;
+  }
+  for (auto& [mod, words] : spirv_by_mod) {
+    if (entry.spirv_by_mod.emplace(mod, std::move(words)).second) {
+      entry.prewarmed_mods.insert(mod);
+    }
+  }
 }
 
 std::span<const uint32_t> ShaderManager::GetOrTranslateSpirvLocked(
     CachedSpirvEntry& entry, uint64_t mod_value,
     rex::graphics::SpirvShaderTranslator& translator) {
   if (auto it = entry.spirv_by_mod.find(mod_value); it != entry.spirv_by_mod.end()) {
+    if (!entry.prewarmed_mods.empty() && entry.prewarmed_mods.erase(mod_value)) {
+      GuestCreation().prewarm_shader_hits.fetch_add(1, std::memory_order_relaxed);
+    }
     return it->second;
   }
+  const uint64_t t0 = PerfNowNs();
   EnsureTranslatorLocked();
   rex::graphics::Shader::Translation* tr = entry.shader->GetOrCreateTranslation(mod_value);
   if (!tr) {
@@ -1017,6 +1068,12 @@ std::span<const uint32_t> ShaderManager::GetOrTranslateSpirvLocked(
   std::vector<uint32_t> words(bin.size() / 4u);
   std::memcpy(words.data(), bin.data(), bin.size());
   auto [it, _] = entry.spirv_by_mod.emplace(mod_value, std::move(words));
+  GuestCreationStats& gs = GuestCreation();
+  gs.translations.fetch_add(1, std::memory_order_relaxed);
+  gs.translate_ns.fetch_add(PerfNowNs() - t0, std::memory_order_relaxed);
+  ShaderStorage::Get().RecordShader(entry.shader->type(), entry.scale_x, entry.scale_y,
+                                    entry.shader->ucode_data_hash(), entry.shader->ucode_data(),
+                                    mod_value, PipelineCache::SpirvHash(it->second));
   return it->second;
 }
 

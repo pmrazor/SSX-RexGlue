@@ -206,9 +206,11 @@ void NativeGraphicsSystem::SetInterruptCallback(uint32_t callback, uint32_t user
               user_data);
 }
 
-void NativeGraphicsSystem::InitializeShaderStorage(const std::filesystem::path& /*cache_root*/,
+void NativeGraphicsSystem::InitializeShaderStorage(const std::filesystem::path& cache_root,
                                                    uint32_t /*title_id*/, bool /*blocking*/) {
-  // M0 uses no Xenos shader translation; persistent SPIR-V cache arrives in M1+.
+  // Loads the persistent shader / pipeline cache and starts the pre-warm workers
+  // (asynchronous; the guest's main thread starts right after this returns).
+  NativeRenderer::Get().InitializeShaderStorage(cache_root);
 }
 
 uint32_t NativeGraphicsSystem::ReadRegisterThunk(void* /*ppc_context*/, NativeGraphicsSystem* gs,

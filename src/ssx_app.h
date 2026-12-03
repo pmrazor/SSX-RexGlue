@@ -41,6 +41,11 @@ class SsxApp : public rex::ReXApp {
     ssx::native::InitHooksMode();
     ssx::D3dTraceInit();
     auto_runner_.AttachInput(runtime());
+    auto_runner_.SetBeforeCloseCallback([]() {
+      if (ssx::native::IsEnabled()) {
+        ssx::native::NativeRenderer::Get().FlushForExit();
+      }
+    });
   }
 
   void OnPostLaunchModule(rex::system::XThread* thread) override {
@@ -71,6 +76,7 @@ class SsxApp : public rex::ReXApp {
     }
     diagnostics_flushed_ = true;
     if (ssx::native::IsEnabled()) {
+      ssx::native::NativeRenderer::Get().FlushForExit();
       ssx::native::NativeRenderer::Get().LogSummary();
     }
     if (ssx::native::IsVsPatchTestEnabled()) {

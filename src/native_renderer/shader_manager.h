@@ -203,6 +203,16 @@ class ShaderManager {
     return registry_generation_.load(std::memory_order_acquire);
   }
 
+  // Persistent shader cache pre-warm (shader_storage.cpp worker threads): inserts an analyzed
+  // shader translated off-thread with the same translator configuration. If the draw path
+  // already has an entry for the key, only the missing modifications are added.
+  void AdoptPrewarmedShader(rex::graphics::xenos::ShaderType type, uint64_t ucode_hash,
+                            uint32_t scale_x, uint32_t scale_y,
+                            std::unique_ptr<rex::graphics::SpirvShader> shader,
+                            std::vector<std::pair<uint64_t, std::vector<uint32_t>>> spirv_by_mod);
+  uint32_t scale_x() const noexcept { return scale_x_; }
+  uint32_t scale_y() const noexcept { return scale_y_; }
+
   // Native draw-path shader lookup & SPIR-V translation API.
   TranslatedShader GetVertexShader(
       uint8_t* base, uint32_t dev,
@@ -268,6 +278,10 @@ class ShaderManager {
   struct CachedSpirvEntry {
     std::unique_ptr<rex::graphics::SpirvShader> shader;
     std::unordered_map<uint64_t, std::vector<uint32_t>> spirv_by_mod;
+    // Modifications inserted by the pre-warm and not yet requested by a draw.
+    std::unordered_set<uint64_t> prewarmed_mods;
+    uint8_t scale_x = 1;
+    uint8_t scale_y = 1;
   };
 
   void EnsureTranslatorLocked();

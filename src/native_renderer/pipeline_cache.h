@@ -8,7 +8,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -109,6 +111,77 @@ struct PipelineKey {
   };
 };
 
+// Run-independent identity of a graphics pipeline, used by the persistent shader cache
+// (shader_storage.h): the PipelineKey's per-run module / layout IDs are replaced by the
+// SPIR-V content hashes and the texture / sampler binding counts of the layout.
+struct StablePipelineKey {
+  uint64_t vs_hash = 0;
+  uint64_t ps_hash = 0;
+  uint64_t layout_key = 0;  // PipelineCache::LayoutKey(textures/samplers VS, PS)
+  uint64_t state0 = 0;      // PipelineKey::w0 >> 48 (topology .. blend_enable)
+  uint64_t w1 = 0;
+  uint64_t w2 = 0;
+
+  bool operator==(const StablePipelineKey&) const noexcept = default;
+  struct Hasher {
+    size_t operator()(const StablePipelineKey& k) const noexcept {
+      uint64_t h = k.vs_hash ^ (k.ps_hash * 0x9E3779B97F4A7C15ull) ^
+                   (k.layout_key * 0xBF58476D1CE4E5B9ull) ^ (k.state0 * 0x94D049BB133111EBull) ^
+                   (k.w1 * 0xD6E8FEB86659FD93ull) ^ (k.w2 * 0xFF51AFD7ED558CCDull);
+      h ^= h >> 33;
+      h *= 0xC4CEB9FE1A85EC53ull;
+      h ^= h >> 33;
+      return size_t(h);
+    }
+  };
+};
+
+// Guest-thread shader / pipeline creation counters (relaxed atomics, never reset; the
+// --ssx_native_perf_stats report and the shutdown summary take deltas).
+struct GuestCreationStats {
+  std::atomic<uint64_t> translations{0};  // SPIR-V translations (incl. ucode analysis)
+  std::atomic<uint64_t> translate_ns{0};
+  std::atomic<uint64_t> modules{0};  // vkCreateShaderModule
+  std::atomic<uint64_t> module_ns{0};
+  std::atomic<uint64_t> pipelines{0};  // vkCreateGraphicsPipelines
+  std::atomic<uint64_t> pipeline_ns{0};
+  std::atomic<uint64_t> prewarm_pipeline_hits{0};  // pipelines adopted from the pre-warm
+  std::atomic<uint64_t> prewarm_shader_hits{0};    // translations adopted from the pre-warm
+};
+GuestCreationStats& GuestCreation();
+
+// Plain copy of GuestCreationStats for deltas.
+struct GuestCreationSnapshot {
+  uint64_t translations = 0, translate_ns = 0, modules = 0, module_ns = 0, pipelines = 0,
+           pipeline_ns = 0, prewarm_pipeline_hits = 0, prewarm_shader_hits = 0;
+  static GuestCreationSnapshot Take() noexcept {
+    const GuestCreationStats& s = GuestCreation();
+    GuestCreationSnapshot r;
+    r.translations = s.translations.load(std::memory_order_relaxed);
+    r.translate_ns = s.translate_ns.load(std::memory_order_relaxed);
+    r.modules = s.modules.load(std::memory_order_relaxed);
+    r.module_ns = s.module_ns.load(std::memory_order_relaxed);
+    r.pipelines = s.pipelines.load(std::memory_order_relaxed);
+    r.pipeline_ns = s.pipeline_ns.load(std::memory_order_relaxed);
+    r.prewarm_pipeline_hits = s.prewarm_pipeline_hits.load(std::memory_order_relaxed);
+    r.prewarm_shader_hits = s.prewarm_shader_hits.load(std::memory_order_relaxed);
+    return r;
+  }
+  GuestCreationSnapshot operator-(const GuestCreationSnapshot& o) const noexcept {
+    GuestCreationSnapshot r;
+    r.translations = translations - o.translations;
+    r.translate_ns = translate_ns - o.translate_ns;
+    r.modules = modules - o.modules;
+    r.module_ns = module_ns - o.module_ns;
+    r.pipelines = pipelines - o.pipelines;
+    r.pipeline_ns = pipeline_ns - o.pipeline_ns;
+    r.prewarm_pipeline_hits = prewarm_pipeline_hits - o.prewarm_pipeline_hits;
+    r.prewarm_shader_hits = prewarm_shader_hits - o.prewarm_shader_hits;
+    return r;
+  }
+  uint64_t total_ns() const noexcept { return translate_ns + module_ns + pipeline_ns; }
+};
+
 // Packed 22-bit sampler key (UINT32_MAX reserved as empty cache sentinel).
 using SamplerKey = uint32_t;
 
@@ -152,6 +225,30 @@ class PipelineCache {
   size_t pipeline_count() const { return pipelines_.size(); }
   size_t pipeline_failures() const { return pipeline_failures_; }
 
+  // --- Persistent cache / pre-warm (shader_storage.cpp) ------------------------------
+  static uint64_t LayoutKey(uint32_t textures_vertex, uint32_t samplers_vertex,
+                            uint32_t textures_pixel, uint32_t samplers_pixel) noexcept {
+    return (uint64_t(textures_vertex) << 48) | (uint64_t(samplers_vertex) << 32) |
+           (uint64_t(textures_pixel) << 16) | uint64_t(samplers_pixel);
+  }
+  static uint64_t SpirvHash(std::span<const uint32_t> spirv) noexcept;
+  // Replaces the (empty) VkPipelineCache with one seeded from already validated disk data.
+  // Call only before the guest draws (gpu_mutex_ held, no pre-warm workers running).
+  bool SeedVkPipelineCache(std::span<const uint8_t> data);
+  // Serialized VkPipelineCache contents (vkGetPipelineCacheData; thread-safe).
+  std::vector<uint8_t> GetVkPipelineCacheData() const;
+  // Thread-safe: creates a pipeline from explicit modules / layout and the state bits of
+  // `state` (its module / layout IDs are ignored). Returns VK_NULL_HANDLE on failure.
+  VkPipeline CreatePipeline(VkShaderModule vs, VkShaderModule ps, VkPipelineLayout layout,
+                            const PipelineKey& state) const;
+  // Thread-safe: pipeline layout owned by the pre-warm (identically defined, hence
+  // compatible, with the draw path's layout for the same LayoutKey).
+  VkPipelineLayout GetPrewarmLayout(uint64_t layout_key);
+  // Thread-safe: hands a pre-warmed pipeline to the draw path (GetPipeline adopts it on its
+  // first miss for that stable key). Destroys `pipeline` if the key is already present.
+  void AddPrewarmedPipeline(const StablePipelineKey& key, VkPipeline pipeline);
+  size_t prewarmed_pipeline_count() const;
+
  private:
   struct FastPipelineSlot {
     PipelineKey key{};
@@ -167,6 +264,9 @@ class PipelineCache {
   };
 
   VkDescriptorSetLayout GetTextureSetLayout(bool is_vertex, uint32_t textures, uint32_t samplers);
+  VkDescriptorSetLayout CreateTextureSetLayout(bool is_vertex, uint32_t textures,
+                                               uint32_t samplers) const;
+  StablePipelineKey MakeStableKey(const PipelineKey& key) const;
 
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   uint32_t shared_memory_binding_count_ = 1;
@@ -179,7 +279,10 @@ class PipelineCache {
   std::unordered_map<uint64_t, PipelineLayoutEntry> pipeline_layouts_;
   std::unordered_map<const uint32_t*, uint16_t> shader_module_ids_;
   std::vector<VkShaderModule> modules_by_id_;
+  std::vector<uint64_t> module_hashes_by_id_;
+  std::unordered_map<uint64_t, uint16_t> module_ids_by_hash_;
   std::vector<VkPipelineLayout> layouts_by_id_;
+  std::vector<uint64_t> layout_keys_by_id_;
   uint16_t next_layout_id_ = 1;
 
   PipelineKey last_pipeline_key_{};
@@ -191,6 +294,12 @@ class PipelineCache {
   std::unordered_map<PipelineKey, VkPipeline, PipelineKey::Hasher> pipelines_;
   std::unordered_map<SamplerKey, VkSampler> samplers_;
   size_t pipeline_failures_ = 0;
+
+  // Pre-warm state, shared with the shader_storage worker threads.
+  mutable std::mutex prewarm_mutex_;
+  std::unordered_map<StablePipelineKey, VkPipeline, StablePipelineKey::Hasher> prewarmed_;
+  std::unordered_map<uint64_t, VkDescriptorSetLayout> prewarm_set_layouts_;
+  std::unordered_map<uint64_t, VkPipelineLayout> prewarm_layouts_;
 };
 
 }  // namespace ssx::native

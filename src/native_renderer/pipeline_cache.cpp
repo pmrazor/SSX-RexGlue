@@ -4,15 +4,30 @@
 
 #include <array>
 
+#include <xxh3.h>
+
 #include <rex/assert.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/logging.h>
 #include <rex/ui/vulkan/util.h>
 
+#include "native_renderer/perf_stats.h"
+#include "native_renderer/shader_storage.h"
+#include "native_renderer/vk_extra_functions.h"
+
 namespace ssx::native {
 
 namespace xenos = rex::graphics::xenos;
 using rex::graphics::SpirvShaderTranslator;
+
+GuestCreationStats& GuestCreation() {
+  static GuestCreationStats stats;
+  return stats;
+}
+
+uint64_t PipelineCache::SpirvHash(std::span<const uint32_t> spirv) noexcept {
+  return spirv.empty() ? 0u : XXH3_64bits(spirv.data(), spirv.size_bytes());
+}
 
 PipelineCache::~PipelineCache() { Shutdown(); }
 
@@ -24,7 +39,9 @@ bool PipelineCache::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devic
   const VkDevice device = vulkan_device_->device();
 
   modules_by_id_.assign(1u, VK_NULL_HANDLE);
+  module_hashes_by_id_.assign(1u, 0u);
   layouts_by_id_.assign(1u, VK_NULL_HANDLE);
+  layout_keys_by_id_.assign(1u, 0u);
   next_layout_id_ = 1u;
   last_pipeline_ = VK_NULL_HANDLE;
   fast_pipelines_.fill({});
@@ -76,7 +93,61 @@ bool PipelineCache::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devic
     return false;
   }
 
+  VkPipelineCacheCreateInfo cache_info{};
+  cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  if (ExtraVk().vkCreatePipelineCache(device, &cache_info, nullptr, &vk_pipeline_cache_) !=
+      VK_SUCCESS) {
+    REXLOG_WARN("PipelineCache: vkCreatePipelineCache failed; pipelines are created uncached");
+    vk_pipeline_cache_ = VK_NULL_HANDLE;
+  }
+
   return true;
+}
+
+bool PipelineCache::SeedVkPipelineCache(std::span<const uint8_t> data) {
+  if (!vulkan_device_ || data.empty()) {
+    return false;
+  }
+  VkPipelineCacheCreateInfo cache_info{};
+  cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  cache_info.initialDataSize = data.size();
+  cache_info.pInitialData = data.data();
+  VkPipelineCache seeded = VK_NULL_HANDLE;
+  if (ExtraVk().vkCreatePipelineCache(vulkan_device_->device(), &cache_info, nullptr, &seeded) !=
+      VK_SUCCESS) {
+    REXLOG_WARN("PipelineCache: vkCreatePipelineCache rejected the cached data ({} bytes)",
+                data.size());
+    return false;
+  }
+  if (vk_pipeline_cache_ != VK_NULL_HANDLE) {
+    ExtraVk().vkDestroyPipelineCache(vulkan_device_->device(), vk_pipeline_cache_, nullptr);
+  }
+  vk_pipeline_cache_ = seeded;
+  return true;
+}
+
+std::vector<uint8_t> PipelineCache::GetVkPipelineCacheData() const {
+  std::vector<uint8_t> data;
+  if (!vulkan_device_ || vk_pipeline_cache_ == VK_NULL_HANDLE) {
+    return data;
+  }
+  const VkDevice device = vulkan_device_->device();
+  size_t size = 0;
+  if (ExtraVk().vkGetPipelineCacheData(device, vk_pipeline_cache_, &size, nullptr) !=
+          VK_SUCCESS ||
+      !size) {
+    return data;
+  }
+  data.resize(size);
+  // VK_INCOMPLETE if pipelines were added between the two calls; the prefix is still valid.
+  const VkResult res =
+      ExtraVk().vkGetPipelineCacheData(device, vk_pipeline_cache_, &size, data.data());
+  if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+    data.clear();
+    return data;
+  }
+  data.resize(size);
+  return data;
 }
 
 void PipelineCache::Shutdown() {
@@ -91,6 +162,25 @@ void PipelineCache::Shutdown() {
     }
   }
   pipelines_.clear();
+  {
+    std::lock_guard lock(prewarm_mutex_);
+    for (auto& [k, p] : prewarmed_) {
+      dfn.vkDestroyPipeline(device, p, nullptr);
+    }
+    prewarmed_.clear();
+    for (auto& [k, l] : prewarm_layouts_) {
+      dfn.vkDestroyPipelineLayout(device, l, nullptr);
+    }
+    prewarm_layouts_.clear();
+    for (auto& [k, l] : prewarm_set_layouts_) {
+      dfn.vkDestroyDescriptorSetLayout(device, l, nullptr);
+    }
+    prewarm_set_layouts_.clear();
+  }
+  if (vk_pipeline_cache_ != VK_NULL_HANDLE) {
+    ExtraVk().vkDestroyPipelineCache(device, vk_pipeline_cache_, nullptr);
+    vk_pipeline_cache_ = VK_NULL_HANDLE;
+  }
   for (auto& [k, s] : samplers_) {
     dfn.vkDestroySampler(device, s, nullptr);
   }
@@ -101,12 +191,15 @@ void PipelineCache::Shutdown() {
     }
   }
   modules_by_id_.clear();
+  module_hashes_by_id_.clear();
   shader_module_ids_.clear();
+  module_ids_by_hash_.clear();
   for (auto& [k, l] : pipeline_layouts_) {
     dfn.vkDestroyPipelineLayout(device, l.layout, nullptr);
   }
   pipeline_layouts_.clear();
   layouts_by_id_.clear();
+  layout_keys_by_id_.clear();
   next_layout_id_ = 1u;
   for (auto& [k, l] : texture_set_layouts_) {
     dfn.vkDestroyDescriptorSetLayout(device, l, nullptr);
@@ -138,6 +231,15 @@ VkDescriptorSetLayout PipelineCache::GetTextureSetLayout(bool is_vertex, uint32_
   if (auto it = texture_set_layouts_.find(key); it != texture_set_layouts_.end()) {
     return it->second;
   }
+  const VkDescriptorSetLayout layout = CreateTextureSetLayout(is_vertex, textures, samplers);
+  if (layout != VK_NULL_HANDLE) {
+    texture_set_layouts_.emplace(key, layout);
+  }
+  return layout;
+}
+
+VkDescriptorSetLayout PipelineCache::CreateTextureSetLayout(bool is_vertex, uint32_t textures,
+                                                            uint32_t samplers) const {
   std::vector<VkDescriptorSetLayoutBinding> bindings(textures + samplers);
   const VkShaderStageFlags stage =
       is_vertex ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -159,7 +261,6 @@ VkDescriptorSetLayout PipelineCache::GetTextureSetLayout(bool is_vertex, uint32_
                  textures, samplers);
     return VK_NULL_HANDLE;
   }
-  texture_set_layouts_.emplace(key, layout);
   return layout;
 }
 
@@ -167,8 +268,7 @@ const PipelineLayoutEntry* PipelineCache::GetPipelineLayout(uint32_t textures_ve
                                                             uint32_t samplers_vertex,
                                                             uint32_t textures_pixel,
                                                             uint32_t samplers_pixel) {
-  const uint64_t key = (uint64_t(textures_vertex) << 48) | (uint64_t(samplers_vertex) << 32) |
-                       (uint64_t(textures_pixel) << 16) | uint64_t(samplers_pixel);
+  const uint64_t key = LayoutKey(textures_vertex, samplers_vertex, textures_pixel, samplers_pixel);
   const uint32_t fast_idx =
       uint32_t(((key ^ (key >> 32)) * 0x9E3779B97F4A7C15ull) >> 58) & (kFastLayoutCacheSize - 1u);
   FastLayoutSlot& fast = fast_layouts_[fast_idx];
@@ -204,8 +304,10 @@ const PipelineLayoutEntry* PipelineCache::GetPipelineLayout(uint32_t textures_ve
   entry.id = next_layout_id_++;
   if (layouts_by_id_.size() <= entry.id) {
     layouts_by_id_.resize(size_t(entry.id) + 1u, VK_NULL_HANDLE);
+    layout_keys_by_id_.resize(size_t(entry.id) + 1u, 0u);
   }
   layouts_by_id_[entry.id] = entry.layout;
+  layout_keys_by_id_[entry.id] = key;
   auto [it, _] = pipeline_layouts_.emplace(key, entry);
   fast.key = key;
   fast.entry = &it->second;
@@ -219,6 +321,15 @@ uint16_t PipelineCache::GetShaderModuleId(std::span<const uint32_t> spirv) {
   if (auto it = shader_module_ids_.find(spirv.data()); it != shader_module_ids_.end()) {
     return it->second;
   }
+  // Identical SPIR-V from different translations (e.g. VS variants whose patched dwords the
+  // translation ignores) shares one module, so equal pipelines get equal PipelineKeys (and one
+  // pre-warmed pipeline is not adopted by one key and re-created for the other).
+  const uint64_t spirv_hash = SpirvHash(spirv);
+  if (auto it = module_ids_by_hash_.find(spirv_hash); it != module_ids_by_hash_.end()) {
+    shader_module_ids_.emplace(spirv.data(), it->second);
+    return it->second;
+  }
+  const uint64_t t0 = PerfNowNs();
   VkShaderModule module = rex::ui::vulkan::util::CreateShaderModule(
       vulkan_device_, spirv.data(), spirv.size_bytes());
   if (module == VK_NULL_HANDLE) {
@@ -228,8 +339,101 @@ uint16_t PipelineCache::GetShaderModuleId(std::span<const uint32_t> spirv) {
   assert_true(modules_by_id_.size() < UINT16_MAX);
   const uint16_t id = uint16_t(modules_by_id_.size());
   modules_by_id_.push_back(module);
+  module_hashes_by_id_.push_back(spirv_hash);
   shader_module_ids_.emplace(spirv.data(), id);
+  module_ids_by_hash_.emplace(spirv_hash, id);
+  GuestCreationStats& gs = GuestCreation();
+  gs.modules.fetch_add(1, std::memory_order_relaxed);
+  gs.module_ns.fetch_add(PerfNowNs() - t0, std::memory_order_relaxed);
   return id;
+}
+
+StablePipelineKey PipelineCache::MakeStableKey(const PipelineKey& key) const {
+  const uint16_t vs_id = uint16_t(key.w0 & 0xFFFFu);
+  const uint16_t ps_id = uint16_t((key.w0 >> 16) & 0xFFFFu);
+  const uint16_t layout_id = uint16_t((key.w0 >> 32) & 0xFFFFu);
+  StablePipelineKey s;
+  s.vs_hash = vs_id < module_hashes_by_id_.size() ? module_hashes_by_id_[vs_id] : 0u;
+  s.ps_hash = ps_id < module_hashes_by_id_.size() ? module_hashes_by_id_[ps_id] : 0u;
+  s.layout_key = layout_id < layout_keys_by_id_.size() ? layout_keys_by_id_[layout_id] : 0u;
+  s.state0 = key.w0 >> 48;
+  s.w1 = key.w1;
+  s.w2 = key.w2;
+  return s;
+}
+
+VkPipelineLayout PipelineCache::GetPrewarmLayout(uint64_t layout_key) {
+  if (!vulkan_device_) {
+    return VK_NULL_HANDLE;
+  }
+  std::lock_guard lock(prewarm_mutex_);
+  if (auto it = prewarm_layouts_.find(layout_key); it != prewarm_layouts_.end()) {
+    return it->second;
+  }
+  const uint32_t counts[4] = {uint32_t(layout_key >> 48) & 0xFFFFu,
+                              uint32_t(layout_key >> 32) & 0xFFFFu,
+                              uint32_t(layout_key >> 16) & 0xFFFFu, uint32_t(layout_key) & 0xFFFFu};
+  // Sanity bound for keys read from disk (the translator binds at most 32 fetch constants).
+  for (uint32_t c : counts) {
+    if (c > 64u) {
+      return VK_NULL_HANDLE;
+    }
+  }
+  auto get_set_layout = [&](bool is_vertex, uint32_t textures,
+                            uint32_t samplers) -> VkDescriptorSetLayout {
+    if (!textures && !samplers) {
+      return empty_layout_;
+    }
+    const uint64_t key = (uint64_t(is_vertex) << 63) | (uint64_t(textures) << 32) | samplers;
+    if (auto it = prewarm_set_layouts_.find(key); it != prewarm_set_layouts_.end()) {
+      return it->second;
+    }
+    const VkDescriptorSetLayout l = CreateTextureSetLayout(is_vertex, textures, samplers);
+    if (l != VK_NULL_HANDLE) {
+      prewarm_set_layouts_.emplace(key, l);
+    }
+    return l;
+  };
+  std::array<VkDescriptorSetLayout, SpirvShaderTranslator::kDescriptorSetCount> set_layouts{};
+  set_layouts[SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] = shared_memory_layout_;
+  set_layouts[SpirvShaderTranslator::kDescriptorSetConstants] = constants_layout_;
+  set_layouts[SpirvShaderTranslator::kDescriptorSetTexturesVertex] =
+      get_set_layout(true, counts[0], counts[1]);
+  set_layouts[SpirvShaderTranslator::kDescriptorSetTexturesPixel] =
+      get_set_layout(false, counts[2], counts[3]);
+  if (set_layouts[SpirvShaderTranslator::kDescriptorSetTexturesVertex] == VK_NULL_HANDLE ||
+      set_layouts[SpirvShaderTranslator::kDescriptorSetTexturesPixel] == VK_NULL_HANDLE) {
+    return VK_NULL_HANDLE;
+  }
+  VkPipelineLayoutCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  info.setLayoutCount = uint32_t(set_layouts.size());
+  info.pSetLayouts = set_layouts.data();
+  VkPipelineLayout layout = VK_NULL_HANDLE;
+  if (vulkan_device_->functions().vkCreatePipelineLayout(vulkan_device_->device(), &info, nullptr,
+                                                         &layout) != VK_SUCCESS) {
+    return VK_NULL_HANDLE;
+  }
+  prewarm_layouts_.emplace(layout_key, layout);
+  return layout;
+}
+
+void PipelineCache::AddPrewarmedPipeline(const StablePipelineKey& key, VkPipeline pipeline) {
+  if (pipeline == VK_NULL_HANDLE) {
+    return;
+  }
+  {
+    std::lock_guard lock(prewarm_mutex_);
+    if (prewarmed_.emplace(key, pipeline).second) {
+      return;
+    }
+  }
+  vulkan_device_->functions().vkDestroyPipeline(vulkan_device_->device(), pipeline, nullptr);
+}
+
+size_t PipelineCache::prewarmed_pipeline_count() const {
+  std::lock_guard lock(prewarm_mutex_);
+  return prewarmed_.size();
 }
 
 VkShaderModule PipelineCache::GetShaderModule(std::span<const uint32_t> spirv) {
@@ -261,6 +465,52 @@ VkPipeline PipelineCache::GetPipeline(const PipelineKey& key) {
   const uint16_t vs_id = uint16_t(key.w0 & 0xFFFFu);
   const uint16_t ps_id = uint16_t((key.w0 >> 16) & 0xFFFFu);
   const uint16_t layout_id = uint16_t((key.w0 >> 32) & 0xFFFFu);
+  const StablePipelineKey stable = MakeStableKey(key);
+
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  {
+    std::lock_guard lock(prewarm_mutex_);
+    if (auto it = prewarmed_.find(stable); it != prewarmed_.end()) {
+      pipeline = it->second;
+      prewarmed_.erase(it);
+    }
+  }
+  if (pipeline != VK_NULL_HANDLE) {
+    GuestCreation().prewarm_pipeline_hits.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    const VkShaderModule vs_mod =
+        vs_id < modules_by_id_.size() ? modules_by_id_[vs_id] : VK_NULL_HANDLE;
+    const VkShaderModule ps_mod =
+        ps_id < modules_by_id_.size() ? modules_by_id_[ps_id] : VK_NULL_HANDLE;
+    const VkPipelineLayout pipe_layout =
+        layout_id < layouts_by_id_.size() ? layouts_by_id_[layout_id] : VK_NULL_HANDLE;
+    const uint64_t t0 = PerfNowNs();
+    pipeline = CreatePipeline(vs_mod, ps_mod, pipe_layout, key);
+    GuestCreationStats& gs = GuestCreation();
+    gs.pipelines.fetch_add(1, std::memory_order_relaxed);
+    gs.pipeline_ns.fetch_add(PerfNowNs() - t0, std::memory_order_relaxed);
+    if (pipeline == VK_NULL_HANDLE) {
+      ++pipeline_failures_;
+    } else {
+      ShaderStorage::Get().RecordPipeline(stable);
+    }
+  }
+  pipelines_.emplace(key, pipeline);
+  if (pipeline != VK_NULL_HANDLE) {
+    fast.key = key;
+    fast.pipeline = pipeline;
+    last_pipeline_key_ = key;
+    last_pipeline_ = pipeline;
+  }
+  return pipeline;
+}
+
+VkPipeline PipelineCache::CreatePipeline(VkShaderModule vs_mod, VkShaderModule ps_mod,
+                                         VkPipelineLayout pipe_layout,
+                                         const PipelineKey& key) const {
+  if (vs_mod == VK_NULL_HANDLE || pipe_layout == VK_NULL_HANDLE) {
+    return VK_NULL_HANDLE;
+  }
   const uint32_t topology = uint32_t((key.w0 >> 48) & 0xFu);
   const bool primitive_restart = ((key.w0 >> 52) & 1u) != 0u;
   const uint32_t polygon_mode = uint32_t((key.w0 >> 53) & 3u);
@@ -292,11 +542,6 @@ VkPipeline PipelineCache::GetPipeline(const PipelineKey& key) {
 
   const VkFormat color_format = VkFormat(key.w2 & 0x3FFu);
   const VkFormat depth_format = VkFormat((key.w2 >> 10) & 0x3FFu);
-
-  const VkShaderModule vs_mod = vs_id < modules_by_id_.size() ? modules_by_id_[vs_id] : VK_NULL_HANDLE;
-  const VkShaderModule ps_mod = ps_id < modules_by_id_.size() ? modules_by_id_[ps_id] : VK_NULL_HANDLE;
-  const VkPipelineLayout pipe_layout =
-      layout_id < layouts_by_id_.size() ? layouts_by_id_[layout_id] : VK_NULL_HANDLE;
 
   const auto& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
@@ -412,16 +657,8 @@ VkPipeline PipelineCache::GetPipeline(const PipelineKey& key) {
   const VkResult res = dfn.vkCreateGraphicsPipelines(device, vk_pipeline_cache_, 1, &pipeline_info,
                                                      nullptr, &pipeline);
   if (res != VK_SUCCESS) {
-    ++pipeline_failures_;
     REXLOG_ERROR("PipelineCache: vkCreateGraphicsPipelines failed ({})", int(res));
     pipeline = VK_NULL_HANDLE;
-  }
-  pipelines_.emplace(key, pipeline);
-  if (pipeline != VK_NULL_HANDLE) {
-    fast.key = key;
-    fast.pipeline = pipeline;
-    last_pipeline_key_ = key;
-    last_pipeline_ = pipeline;
   }
   return pipeline;
 }

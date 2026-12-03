@@ -338,14 +338,79 @@ Because we suppress `Draw*` (including `sub_8233F710`):
 - **Graphics Pipeline Cache Key:**
   - `(vs_spirv_key, ps_spirv_key, topology, prim_restart, polygon_mode, cull_mode, front_face, depth_bias_enable, depth_test/write/compare, stencil_enable/ops, blend_state_rt0, color_write_mask_rt0, rt0_format, ds_format, msaa_samples, render_pass_compat_key)`.
   - Dynamic states: `VIEWPORT`, `SCISSOR`, `BLEND_CONSTANTS`, `DEPTH_BIAS`, `STENCIL_COMPARE_MASK`, `STENCIL_WRITE_MASK`, `STENCIL_REFERENCE`.
-  - Persisted via `VkPipelineCache` under `cache_root` (`InitializeShaderStorage`).
+  - Persisted via `VkPipelineCache` under `cache_root` (`InitializeShaderStorage`); see §5.4 for the
+    implemented record / pre-warm cache.
 - **Quad Lists (`QUADLIST`, prim type 13 — 853K draws in run2):**
   - Non-indexed (`DrawVertices` / `DrawVerticesUP`): bind a single pre-baked static `uint16_t` quad-to-triangle index buffer (`0,1,2, 0,2,3, ...` for 65,536 vertices, 192 KiB) and issue `vkCmdDrawIndexed((vtx_count / 4) * 6, 1, 0, start_vtx, 0)` using `VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST`.
   - Indexed (`DrawIndexedVertices`): expand each 4-index quad `(i0,i1,i2,i3)` → `(i0,i1,i2, i0,i2,i3)` into a per-frame scratch index buffer (`VulkanUploadBufferPool`) while byte-swapping.
   - `TRIANGLESTRIP` primitive restart: enable `primitiveRestartEnable` when `PA_SU_SC_MODE_CNTL::multi_prim_ib_ena` is set (`VGT_MULTI_PRIM_IB_RESET_INDX` at `dev+10456`; normalize non-`0xFFFF`/`0xFFFFFFFF` reset indices if ever seen).
 
 ### 5.4 Offline Pre-Warm & Scaleform Runtime Shaders
-- **Runtime path (M1+):** Analyze microcode on `CreateVertexShader`/`CreatePixelShader`, translate SPIR-V on first draw with a new `(vdecl, mod)`, and persist translated SPIR-V blobs + `VkPipelineCache` to disk. With only ~691 total unique programs (645 `.fxo` + 46 Scaleform), cold translation is small and subsequent launches are instant.
+- **Runtime path (M1+):** Analyze microcode on `CreateVertexShader`/`CreatePixelShader`, translate SPIR-V on first draw with a new `(vdecl, mod)`. With only ~691 total unique programs (645 `.fxo` + 46 Scaleform), cold translation is small.
+- **Implemented (M4): record-and-replay cache (`shader_storage.{h,cpp}`, `--ssx_native_shader_cache`,
+  default on).** Instead of extracting `.fxo` containers, the draw path records what it actually
+  used, and the next start replays it:
+  - `shaders.bin`: per (stage, resolution scale, ucode hash) the host-endian microcode *after* the
+    host vfetch / interpolator patching (what `SpirvShader` analyzes) plus every
+    `SpirvShaderTranslator::Modification` value translated for it, and every pipeline the draw
+    path created as a `StablePipelineKey` (VS/PS SPIR-V XXH3 hashes, `LayoutKey` binding counts,
+    `PipelineKey` state bits without the per-run module/layout IDs) tagged with its scale. No
+    SPIR-V or driver data is stored, so the file is GPU-independent; header = magic, format
+    version, `XXH3(REXGLUE_VERSION_STRING)` build key, counts, payload size + XXH3. Any mismatch
+    or failed bounds check discards the whole file (it is rewritten at the next save).
+  - `pipelines.vkc`: `vkGetPipelineCacheData` output behind a header with vendorID, deviceID,
+    driverVersion, `pipelineCacheUUID` and XXH3; the embedded `VkPipelineCacheHeaderVersionOne`
+    must match too. Seeds the `VkPipelineCache` that every `vkCreateGraphicsPipelines` uses.
+  - Directory: `--ssx_native_shader_cache_dir`, default `<cache_root>/native_vulkan` (SDK
+    `cache_root` = `<user data>/cache`, i.e. `Documents/ssx/cache` on Windows,
+    `~/.local/share/ssx/cache` elsewhere): user-writable on every platform (unlike an app
+    bundle or a read-only install next to the exe), outside the git tree, and already where the
+    xenos plugin keeps its shader storage.
+  - Threading: `NativeGraphicsSystem::InitializeShaderStorage` (called by the SDK before the
+    guest's main thread is resumed) loads both files under `gpu_mutex_`, then a pre-warm thread
+    runs `min(4, cores/2)` workers. Phase 1 re-translates the recorded shaders with per-worker
+    `SpirvShaderTranslator`s (same features / scale) and hands each analyzed `SpirvShader` + SPIR-V
+    to `ShaderManager::AdoptPrewarmedShader` (inserted under the ShaderManager mutex; an entry the
+    draw path created first only gets the missing modifications). Phase 2 creates temporary
+    shader modules and the recorded pipelines with pre-warm-owned (identically defined, hence
+    compatible) pipeline layouts into `PipelineCache`'s `prewarmed_` map (own mutex). On a
+    `pipelines_` miss, `GetPipeline` looks up the `StablePipelineKey` there and adopts the
+    pipeline; otherwise it creates it synchronously as before, so a draw never waits for the
+    workers (seen under the validation layer, where the pre-warm takes ~340 ms: one pipeline
+    was created synchronously in 0.3 ms). Records whose SPIR-V no longer reproduces
+    (translator change) are dropped. `GetShaderModuleId` de-duplicates modules by SPIR-V
+    hash: identical SPIR-V produced by different patched VS variants otherwise got two module
+    IDs, i.e. two `PipelineKey`s for one `StablePipelineKey`, and the second one re-created the
+    pipeline after the first adopted the pre-warmed one (10 of 20 warm-race creations before
+    the fix).
+  - Saves: atomically (temp + rename) every 30 s when new records exist, and from
+    `NativeRenderer::FlushForExit` (window close / automation close; the SDK's close path
+    hard-exits without running `Shutdown`).
+  - Measured (RTX 4070, 1x unless noted, final build; the m2 cold row is the corrupted-cache run, `--ssx_native_perf_stats` `create ...` line and the shutdown
+    `creation summary`; guest-thread work):
+
+    | Run | Translations | Shader modules | Pipelines | Worst frame / frames > 20 ms | Notes |
+    |---|---|---|---|---|---|
+    | `m2_checkpoints` cold | 103 (30.5 ms) | 82 (0.9 ms) | 72 (75.0 ms) | 108.8 ms / 19 | cache written: 38 KiB + 2.0 MiB VkPipelineCache |
+    | `m2_checkpoints` warm | 0 | 82 (0.9 ms) | 0 | 95.9 ms / 16 | pre-warm 32.7 ms (255 shaders, 153 pipelines) |
+    | `race_start` cold | 255 (88.7 ms) | 193 (2.3 ms) | 153 (205.2 ms) | 103.9 ms / 62 | peak-map load: 62.8 / 54.4 ms frames with ~40 ms creation each |
+    | `race_start` warm | 0 | 193 (2.6 ms) | 0 | 110.5 ms / 39 | pre-warm 35.4 ms (24.6 ms translation, 10.8 ms pipelines) |
+    | `m2_checkpoints` 1440p cold | 103 (32.1 ms) | 82 (0.8 ms) | 72 (75.9 ms) | 117.3 ms / 16 | scale-2 records |
+    | `m2_checkpoints` 1440p warm | 0 | 82 (0.9 ms) | 0 | 109.2 ms / 21 | pre-warm 14.3 ms |
+
+    The cold race's peak-map frames are gone warm; the remaining 80-114 ms frames (boot,
+    menu/region loads) contain no creation work and appear in cold and warm runs alike. Each
+    record carries its resolution scale: a 1440p run with only a 1x cache reuses just the 1x
+    utility translations (2 translations / 12 pipelines) and appends its scale-2 records; a 1x
+    run skips scale-2 records. Startup cost: loading 6 MiB takes ~6 ms before the guest starts,
+    the pre-warm then runs in the background while the game boots. A truncated `shaders.bin` and
+    a `pipelines.vkc` with one flipped byte are rejected ("truncated payload", "checksum
+    mismatch"), the run proceeds cold and the files are rewritten. Warm `m2_checkpoints` vs the
+    xenos golden shots: SSIM 0.981-0.996; a warm run with `--vulkan_validation_enabled=true` only
+    reports the known VUID-vkQueueSubmit-pSignalSemaphores-00067 / ShaderOutputNotConsumed
+    messages. NVIDIA's driver keeps its own shader disk cache, so cold pipeline creation here
+    (~1.3 ms each) is already partly warm; on MoltenVK (MSL conversion + Metal pipeline compile
+    per pipeline) the cold cost and therefore the gain are expected to be much larger.
 - **Optional pre-warm pass (M4):** A lightweight startup/CLI pre-warmer reads the user's own `game/bootcache.big` and `game/cache1.big` (`EBv3` + `chunklzx` via `libmspack`, already linked in `rexruntime`), extracts the 92 retail `RNAFX` `.fxo` containers, deduplicates the 645 core microcode blobs (stripping the 12-byte `"NJ"` UPDB trailer), and pre-translates all 433 pixel shaders on background threads during boot so in-race compilation stutters are zero.
 - **Scaleform UI (46 shaders):** Flows through the exact same `CreateVertexShader`/`CreatePixelShader` hooks after guest `D3DXCompileShader` (`0x827D5EF8`) produces standard Xenos microcode blobs — no separate HLSL compiler required.
 
@@ -430,7 +495,7 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
 - **Goal:** Production performance on macOS/MoltenVK and Windows Vulkan, 2×+ resolution scaling, and stutter-free races.
 - **Additions:**
   - `--ssx_resolution_scale=N` (2× = `2240×1168` internal / `2560×1440` output, 3×, etc.) across `RenderTargetManager`, `Resolve`, `SpirvShaderTranslator`, and `SystemConstants::textures_resolution_scaled`.
-  - Background `.fxo` shader pre-warmer reading the user's `bootcache.big` + `cache1.big` into the persistent shader/pipeline cache.
+  - Persistent shader/pipeline cache with startup pre-warm (implemented as record-and-replay, §5.4; a `.fxo` extractor reading `bootcache.big` + `cache1.big` would only add content the player has not reached yet, so it is not planned).
   - MoltenVK / Apple Silicon optimizations: audit render-pass `LOAD_OP_CLEAR`/`STORE_OP_DONT_CARE` on depth/MSAA attachments, descriptor-set reuse, upload buffer sizing, and `PhysicalRangeWatcher` page-fault counts on 16 KiB pages.
 - **Implemented (Windows Vulkan, 1×, RTX 4070):** `--ssx_native_perf_stats` reports the
   guest-thread cost per second with a per-stage µs/draw breakdown. On the automated race

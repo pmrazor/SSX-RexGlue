@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -48,6 +49,12 @@ class AutoRunner {
   /// Signals the worker to exit early and waits for it to join.
   void Stop();
 
+  /// Runs on the worker thread right before it requests the window close (the close path
+  /// hard-exits the process, so state that must reach disk is flushed here).
+  void SetBeforeCloseCallback(std::function<void()> callback) {
+    before_close_ = std::move(callback);
+  }
+
  private:
   void Run(rex::Runtime* runtime, rex::ui::Window* window);
 
@@ -56,6 +63,7 @@ class AutoRunner {
   std::mutex stop_mutex_;
   std::condition_variable stop_cv_;
   bool stop_requested_ = false;
+  std::function<void()> before_close_;
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 };
 

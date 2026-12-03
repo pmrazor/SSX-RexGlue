@@ -13,6 +13,10 @@ struct VkExtraFunctions {
   PFN_vkCmdBlitImage vkCmdBlitImage = nullptr;
   PFN_vkCmdResolveImage vkCmdResolveImage = nullptr;
   PFN_vkCmdClearDepthStencilImage vkCmdClearDepthStencilImage = nullptr;
+  // Persistent pipeline cache (shader_storage.cpp / pipeline_cache.cpp).
+  PFN_vkCreatePipelineCache vkCreatePipelineCache = nullptr;
+  PFN_vkDestroyPipelineCache vkDestroyPipelineCache = nullptr;
+  PFN_vkGetPipelineCacheData vkGetPipelineCacheData = nullptr;
 
   bool Load(const rex::ui::vulkan::VulkanDevice* device) {
     const auto get = device->vulkan_instance()->functions().vkGetDeviceProcAddr;
@@ -22,8 +26,15 @@ struct VkExtraFunctions {
     vkCmdResolveImage = reinterpret_cast<PFN_vkCmdResolveImage>(get(dev, "vkCmdResolveImage"));
     vkCmdClearDepthStencilImage = reinterpret_cast<PFN_vkCmdClearDepthStencilImage>(
         get(dev, "vkCmdClearDepthStencilImage"));
-    const bool ok =
-        vkCmdCopyImage && vkCmdBlitImage && vkCmdResolveImage && vkCmdClearDepthStencilImage;
+    vkCreatePipelineCache =
+        reinterpret_cast<PFN_vkCreatePipelineCache>(get(dev, "vkCreatePipelineCache"));
+    vkDestroyPipelineCache =
+        reinterpret_cast<PFN_vkDestroyPipelineCache>(get(dev, "vkDestroyPipelineCache"));
+    vkGetPipelineCacheData =
+        reinterpret_cast<PFN_vkGetPipelineCacheData>(get(dev, "vkGetPipelineCacheData"));
+    const bool ok = vkCmdCopyImage && vkCmdBlitImage && vkCmdResolveImage &&
+                    vkCmdClearDepthStencilImage && vkCreatePipelineCache &&
+                    vkDestroyPipelineCache && vkGetPipelineCacheData;
     if (!ok) {
       REXLOG_ERROR("Native renderer: failed to load extra Vulkan device functions");
     }
