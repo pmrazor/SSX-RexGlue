@@ -255,6 +255,18 @@ void GpuTimer::Collect(uint32_t slot) {
 
   const uint64_t frame_start = readback_[0];
   const uint64_t frame_end = readback_[query_count - 1u];
+  if (frame_start == 0 && frame_end == 0) {
+    // Some drivers (MoltenVK when it cannot allocate the counter buffer) accept the
+    // pool but never write timestamps; report it instead of printing zeros.
+    if (!collect_error_logged_) {
+      collect_error_logged_ = true;
+      REXLOG_WARN("NativeRenderer gpu: the driver returned zero timestamps; timing results are "
+                  "not available on this device");
+    }
+    slot_data.submitted = false;
+    slot_data.regions.clear();
+    return;
+  }
   pending_span_ns_ += uint64_t(TicksToNs(MaskedDelta(frame_end, frame_start)));
   ++pending_frames_;
 

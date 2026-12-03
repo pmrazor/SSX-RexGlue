@@ -40,9 +40,10 @@ enum class GpuCategory : uint32_t {
 
 class GpuTimer {
  public:
-  // Generously larger than the ~60-100 render passes + resolves + transfers a
-  // race frame records (2 queries per region + frame start/end).
-  static constexpr uint32_t kMaxQueriesPerSlot = 8192;
+  // A race frame records ~230 queries (~110 regions x 2 + frame start/end).
+  // Kept small: MoltenVK backs a timestamp pool with an MTLCounterSampleBuffer, and
+  // Apple GPUs refuse buffers above 32 KiB (4096 queries); 8192 failed silently there.
+  static constexpr uint32_t kMaxQueriesPerSlot = 2048;
   static constexpr size_t kTopPassLabels = 8;
 
   // Creates one timestamp query pool per submission slot. Returns false (and
