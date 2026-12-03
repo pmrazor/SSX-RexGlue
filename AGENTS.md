@@ -96,10 +96,14 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--ssx_native_shader_cache_dir` (default empty = `<cache_root>/native_vulkan`, i.e.
   `Documents/ssx/cache/native_vulkan` on Windows, `~/.local/share/ssx/cache/native_vulkan`
   elsewhere; the SDK's `--cache_root` moves it too),
-  `--ssx_scene_full_res` (default `false`; guest-code patch remapping the 3D scene
+  `--ssx_scene_full_res` (default `true`; guest-code patch remapping the 3D scene
   size from mode 4 = 1120x584 to mode 1 = 1280x720, applies to both renderers;
-  in races a base-1440 full-res depth overflows the 2048-tile EDRAM by 112 tiles,
-  so keep it off until that target is relocated),
+  races place a full-res post-FX depth at EDRAM base 1440, which declares 720
+  tiles but only 608 fit, so `src/native_renderer/d3d_hooks.cpp` keeps only the
+  color part of that depth's full-surface ClearF (its depth/stencil part would
+  write the wrapped tail) and `RenderTargetManager` tracks only the addressable
+  `[1440..2048)` range — the host depth image stays 1280x720, so rendering is
+  unchanged; set `false` to restore the game's 1120x584 scene),
   `--ssx_native_anisotropic_override` (default 3 = 4x, mirrors the SDK's `anisotropic_override`,
   which only exists in the xenos plugin), `--ssx_auto_script`, `--ssx_auto_out_dir`,
   `--ssx_auto_seconds`, `--ssx_auto_menu_seconds`, `--ssx_auto_shot_every`.

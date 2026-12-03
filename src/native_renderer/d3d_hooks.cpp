@@ -22,8 +22,11 @@
 #include "d3d_trace.h"
 #include "native_renderer/native_graphics_system.h"
 #include "native_renderer/native_renderer.h"
+#include "native_renderer/state_decoder.h"
 #include "native_renderer/texture_manager.h"
 #include "native_renderer/shader_manager.h"
+
+REXCVAR_DECLARE(bool, ssx_scene_full_res);
 
 REXCVAR_DEFINE_STRING(ssx_renderer, "xenos", "SSX",
                       "Renderer backend: 'xenos' (default GPU emulation plugin) or 'native' "
@@ -601,6 +604,48 @@ REX_EXTERN(__imp__sub_82334860);
 REX_HOOK_RAW(sub_82334860) {
   if (ssx::D3dTraceEnabled()) [[unlikely]] {
     ssx::D3dTraceSharedSimple(ssx::SharedSimpleApi::kApi_82334860);
+  }
+  // With --ssx_scene_full_res the race post-FX chain clears a 1280x720
+  // color+depth+stencil surface in one ClearF while the depth is at EDRAM base
+  // 1440. Only 608 of its 720 tiles fit in EDRAM, so the depth/stencil part of
+  // that clear wraps 112 tiles onto the base-0 color (visible on xenos as a
+  // translucent band + ghosted HUD at the bottom). The full-size surface is only
+  // depth/stencil-tested (depth writes are off), so keep the full color clear and
+  // skip its depth/stencil clear; native keeps its 1280x720 host depth image and
+  // RenderTargetManager tracks just the addressable 608 tiles.
+  const uint32_t clear_dev = ctx.r3.u32;
+  const uint32_t clear_flags = ctx.r4.u32;
+  // Only the real D3D device clear carries the device pointer in r3; the same
+  // lifted helper is also reached through internal calls with other pointers.
+  uint32_t global_dev = 0;
+  const uint32_t global_slot = LoadGuestU32(base, 0x820007FCu);
+  if (IsPlausibleGuestAddr(global_slot)) {
+    global_dev = LoadGuestU32(base, global_slot);
+  }
+  if (REXCVAR_GET(ssx_scene_full_res) && clear_dev != 0u && clear_dev == global_dev &&
+      (clear_flags & 0x30u) != 0u && IsPlausibleGuestAddr(clear_dev) &&
+      (LoadGuestU32(base, clear_dev + 10376u) & 0xFFFu) == 1440u) {
+    const uint32_t ds_surface =
+        LoadGuestU32(base, clear_dev + ssx::native::dev_offsets::kDepthStencil);
+    uint32_t ds_width = 0, ds_height = 0;
+    if (IsPlausibleGuestAddr(ds_surface)) {
+      const uint32_t size_word = LoadGuestU32(base, ds_surface + 36u);
+      ds_width = ((size_word >> 18u) & 0x3FFFu) + 1u;
+      ds_height = ((size_word >> 3u) & 0x7FFFu) + 1u;
+    }
+    if (ds_width == 1280u && ds_height == 720u) {
+      // Keep the full-surface color clear; drop the out-of-range depth/stencil
+      // clear (the surface's depth is write-disabled for all its draws).
+      ctx.r4.u64 = clear_flags & ~0x30u;
+      if (UseNativePath()) {
+        ssx::native::NativeRenderer::Get().ClearF(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32,
+                                                  ctx.r6.u32, float(ctx.f1.f64), ctx.r8.u32);
+      } else {
+        __imp__sub_82334860(ctx, base);
+      }
+      ctx.r3.u64 = 0;
+      return;
+    }
   }
   if (!UseNativePath()) {
     __imp__sub_82334860(ctx, base);

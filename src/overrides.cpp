@@ -20,9 +20,10 @@ REXCVAR_DEFINE_INT32(ssx_render_fps, 60, "SSX",
                      "Render loop rate in Hz (the game ships with 60). 0 removes the cap. "
                      "Flips still follow guest vblanks, so also raise video_mode_refresh_rate "
                      "(the game flips every 2nd vblank unless ssx_present_interval is set).");
-REXCVAR_DEFINE_BOOL(ssx_scene_full_res, false, "SSX",
+REXCVAR_DEFINE_BOOL(ssx_scene_full_res, true, "SSX",
                     "Render the 3D scene at the full 1280x720 output size instead of the game's "
-                    "1120x584 (remaps sub_82FB6120 mode 4 to mode 1; applies to both renderers).");
+                    "1120x584 (remaps sub_82FB6120 mode 4 to mode 1; applies to both renderers). "
+                    "Set false to keep the game's native 1120x584 scene.");
 
 // sub_83046110 reads VSCR via mfvscr (unimplemented in codegen) and returns
 // the NJ (non-Java / denormal flush) bit. Xenon runs with NJ set.

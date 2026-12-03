@@ -103,11 +103,20 @@ uint32_t NormalizeColorTransferFormat(uint32_t raw_fmt) noexcept {
 std::string FormatSurfaceDesc(const RenderTargetKey& k, const EdramSurfaceLayout& layout) {
   const uint32_t msaa_x = 1u << std::min(k.msaa, 2u);
   const uint32_t end_tile = layout.base_tiles + layout.tile_count;
-  char buf[160];
-  std::snprintf(buf, sizeof(buf), "%s base=%u [%u..%u) (%ut) pitch=%upx(%ut) %ux%u %uxMSAA %s",
-                k.is_depth ? "DS" : "RT", layout.base_tiles, layout.base_tiles, end_tile,
-                layout.tile_count, k.pitch, layout.pitch_tiles, k.width, k.height, msaa_x,
-                FormatNameForKey(k));
+  char buf[192];
+  if (layout.clipped_to_edram) {
+    std::snprintf(buf, sizeof(buf),
+                  "%s base=%u [%u..%u) (%ut of %ut, clipped to EDRAM) pitch=%upx(%ut) %ux%u "
+                  "%uxMSAA %s",
+                  k.is_depth ? "DS" : "RT", layout.base_tiles, layout.base_tiles, end_tile,
+                  layout.tile_count, layout.declared_tile_count, k.pitch, layout.pitch_tiles, k.width,
+                  k.height, msaa_x, FormatNameForKey(k));
+  } else {
+    std::snprintf(buf, sizeof(buf), "%s base=%u [%u..%u) (%ut) pitch=%upx(%ut) %ux%u %uxMSAA %s",
+                  k.is_depth ? "DS" : "RT", layout.base_tiles, layout.base_tiles, end_tile,
+                  layout.tile_count, k.pitch, layout.pitch_tiles, k.width, k.height, msaa_x,
+                  FormatNameForKey(k));
+  }
   return std::string(buf);
 }
 
@@ -246,7 +255,17 @@ EdramSurfaceLayout ComputeEdramLayout(const RenderTargetKey& key) noexcept {
   layout.tile_rows =
       (height_samples + xenos::kEdramTileHeightSamples - 1u) / xenos::kEdramTileHeightSamples;
   const uint64_t total_tiles = uint64_t(layout.pitch_tiles) * uint64_t(layout.tile_rows);
-  layout.tile_count = uint32_t(std::min<uint64_t>(total_tiles, kTileCount));
+  layout.declared_tile_count = uint32_t(std::min<uint64_t>(total_tiles, kTileCount));
+  // A guest surface may declare a range past the end of EDRAM: with the 3D scene
+  // at 1280x720 the race post-FX depth at base 1440 requests 720 tiles but only
+  // 2048-1440 = 608 exist, so the last 112 tiles would wrap onto the base-0 scene
+  // color. Its draws have depth writes off and d3d_hooks keeps only the color
+  // part of its full-surface clear (the depth/stencil part would write the
+  // wrapped tail), so track only the addressable tiles instead of claiming a
+  // wrapped tail that would alias the scene color.
+  const uint32_t available_tiles = kTileCount - layout.base_tiles;
+  layout.tile_count = std::min(layout.declared_tile_count, available_tiles);
+  layout.clipped_to_edram = layout.tile_count < layout.declared_tile_count;
   layout.tile_width_guest_px =
       xenos::kEdramTileWidthSamples >>
       (uint32_t(msaa >= xenos::MsaaSamples::k4X) + uint32_t(is_64bpp));
@@ -634,6 +653,13 @@ RenderTarget* RenderTargetManager::GetOrCreate(const RenderTargetKey& key, VkCom
                 rt->scale_y);
   } else {
     REXLOG_INFO("RenderTargetManager: created {}", FormatSurfaceDesc(key, rt->edram_layout));
+  }
+  if (rt->edram_layout.clipped_to_edram) {
+    REXLOG_INFO(
+        "RenderTargetManager: surface range clamped at the end of EDRAM (declared {} tiles at "
+        "base {}, only {} addressable); the wrapped tail is not tracked",
+        rt->edram_layout.declared_tile_count, rt->edram_layout.base_tiles,
+        rt->edram_layout.tile_count);
   }
   RenderTarget* out = rt.get();
   targets_.emplace(key, std::move(rt));
@@ -1060,6 +1086,14 @@ void RenderTargetManager::SyncGuestRect(RenderTarget& dst, int32_t gx1, int32_t 
 void RenderTargetManager::PrepareForRender(RenderTarget& rt, bool will_write, bool writes_stencil,
                                            AliasOp op, VkCommandBuffer cmd,
                                            VkDescriptorPool transient_pool) {
+  if (will_write && rt.edram_layout.clipped_to_edram && !rt.clipped_write_warned) {
+    rt.clipped_write_warned = true;
+    REXLOG_INFO(
+        "RenderTargetManager: clipped surface is bound as a potential write attachment ({}); its "
+        "{} wrapped tiles past the end of EDRAM are not tracked",
+        FormatSurfaceDesc(rt.key, rt.edram_layout),
+        rt.edram_layout.declared_tile_count - rt.edram_layout.tile_count);
+  }
   if (rt.edram_layout.tile_count > 0u) {
     SyncLocalRange(rt, 0u, rt.edram_layout.tile_count, op, cmd, transient_pool);
   }

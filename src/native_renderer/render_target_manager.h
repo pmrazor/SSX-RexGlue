@@ -76,7 +76,14 @@ struct EdramSurfaceLayout {
   uint32_t base_tiles = 0;
   uint32_t pitch_tiles = 0;
   uint32_t tile_rows = 0;
+  // Tiles tracked in the 2048-tile EDRAM array. When a guest surface's declared
+  // range runs past the end of EDRAM (a 1280x720 depth at base 1440 needs 720
+  // tiles but only 608 fit), only the addressable part is tracked; the wrapped
+  // tail is reported in `declared_tile_count` and never claimed (see the
+  // --ssx_scene_full_res note in docs/native-renderer.md).
   uint32_t tile_count = 0;
+  uint32_t declared_tile_count = 0;
+  bool clipped_to_edram = false;
   uint32_t tile_width_guest_px = 80;
   uint32_t tile_height_guest_px = 16;
   bool is_64bpp = false;
@@ -153,6 +160,9 @@ struct RenderTarget {
   uint32_t height = 0;
   VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
   bool stencil_ever_written = false;
+  // One-shot note if a clipped surface (declared range past EDRAM) is ever bound
+  // as a write attachment, i.e. the guest could be dropping unaddressable tiles.
+  bool clipped_write_warned = false;
   // Order of the last host write (rendering begin / clear); 0 = never written.
   uint64_t write_seq = 0;
   // Latest EDRAM write_seq already reflected in this host image per global EDRAM tile.
