@@ -95,6 +95,12 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--ssx_native_vs_patch_test`, `--ssx_native_perf_stats`, `--ssx_native_gpu_timing`,
   `--ssx_native_pass_merge` (default `true`; fewer render passes, see "Native renderer
   performance"; `false` = the previous one-pass-per-attachment-set / pass-per-clear behaviour),
+  Mac GPU-cost A/B diagnostics (default off, init-only): `--ssx_native_debug_tiny_viewport`
+  (1x1 scissor, `native_renderer_draw.cpp`), `--ssx_native_debug_null_ps` (depth-only PS for all
+  draws, `ShaderManager`), `--ssx_native_spirv_relax=MASK` (SPIR-V rewrite in
+  `PipelineCache::CreateGuestShaderModule`: 1 NoContraction, 2 SignedZeroInfNanPreserve,
+  4 DenormFlushToZero/RoundingModeRTE, 8 Invariant), `--ssx_native_spirv_dump=<dir>`
+  (translated SPIR-V + ucode disassembly, `ShaderManager`),
   `--ssx_native_shader_cache` (default `true`; persistent shader/pipeline cache + pre-warm),
   `--ssx_native_shader_cache_dir` (default empty = `<cache_root>/native_vulkan`, i.e.
   `Documents/ssx/cache/native_vulkan` on Windows, `~/.local/share/ssx/cache/native_vulkan`

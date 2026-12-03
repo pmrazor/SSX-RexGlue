@@ -7,6 +7,7 @@
 #include <xxh3.h>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/logging.h>
 #include <rex/ui/vulkan/util.h>
@@ -15,7 +16,79 @@
 #include "native_renderer/shader_storage.h"
 #include "native_renderer/vk_extra_functions.h"
 
+REXCVAR_DEFINE_INT32(
+    ssx_native_spirv_relax, 0, "SSX",
+    "Native renderer diagnostic (MoltenVK A/B): bit mask of SPIR-V rewrites applied to translated "
+    "guest shaders before vkCreateShaderModule. 1 = drop NoContraction decorations (SPIRV-Cross "
+    "turns every such add/mul into a call to a [[clang::optnone]] spvFAdd/spvFMul helper), "
+    "2 = drop the SignedZeroInfNanPreserve execution mode (MoltenVK then compiles with fast "
+    "math), 4 = drop DenormFlushToZero / RoundingModeRTE execution modes, 8 = drop Invariant "
+    "decorations. 0 = off. May change rounding / NaN behaviour.")
+    .range(0, 15)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace ssx::native {
+
+namespace {
+
+// --ssx_native_spirv_relax: removes the selected decorations / execution modes. Removing whole
+// instructions keeps the module valid (the capabilities stay declared, which is allowed).
+std::vector<uint32_t> RelaxSpirv(std::span<const uint32_t> in, uint32_t mask) {
+  constexpr uint32_t kOpExecutionMode = 16, kOpDecorate = 71;
+  constexpr uint32_t kDecorationInvariant = 18, kDecorationNoContraction = 42;
+  constexpr uint32_t kModeDenormFlushToZero = 4460, kModeSignedZeroInfNanPreserve = 4461,
+                     kModeRoundingModeRTE = 4462;
+  std::vector<uint32_t> out;
+  out.reserve(in.size());
+  if (in.size() < 5) {
+    out.assign(in.begin(), in.end());
+    return out;
+  }
+  out.insert(out.end(), in.begin(), in.begin() + 5);
+  for (size_t i = 5; i < in.size();) {
+    const uint32_t count = in[i] >> 16;
+    const uint32_t op = in[i] & 0xFFFFu;
+    if (count == 0 || i + count > in.size()) {
+      out.insert(out.end(), in.begin() + i, in.end());
+      break;
+    }
+    bool drop = false;
+    if (op == kOpDecorate && count >= 3) {
+      drop = ((mask & 1u) && in[i + 2] == kDecorationNoContraction) ||
+             ((mask & 8u) && in[i + 2] == kDecorationInvariant);
+    } else if (op == kOpExecutionMode && count >= 3) {
+      drop = ((mask & 2u) && in[i + 2] == kModeSignedZeroInfNanPreserve) ||
+             ((mask & 4u) && (in[i + 2] == kModeDenormFlushToZero ||
+                              in[i + 2] == kModeRoundingModeRTE));
+    }
+    if (!drop) {
+      out.insert(out.end(), in.begin() + i, in.begin() + i + count);
+    }
+    i += count;
+  }
+  return out;
+}
+
+}  // namespace
+
+VkShaderModule PipelineCache::CreateGuestShaderModule(const rex::ui::vulkan::VulkanDevice* device,
+                                                      std::span<const uint32_t> spirv) {
+  static const uint32_t relax_mask = [] {
+    const uint32_t mask = uint32_t(REXCVAR_GET(ssx_native_spirv_relax));
+    if (mask) {
+      REXLOG_WARN("PipelineCache: --ssx_native_spirv_relax={}: guest shader SPIR-V rewritten "
+                  "(1 NoContraction, 2 SignedZeroInfNanPreserve, 4 denorm/RTE, 8 Invariant)",
+                  mask);
+    }
+    return mask;
+  }();
+  if (relax_mask) {
+    const std::vector<uint32_t> relaxed = RelaxSpirv(spirv, relax_mask);
+    return rex::ui::vulkan::util::CreateShaderModule(device, relaxed.data(),
+                                                     relaxed.size() * sizeof(uint32_t));
+  }
+  return rex::ui::vulkan::util::CreateShaderModule(device, spirv.data(), spirv.size_bytes());
+}
 
 namespace xenos = rex::graphics::xenos;
 using rex::graphics::SpirvShaderTranslator;
@@ -330,8 +403,7 @@ uint16_t PipelineCache::GetShaderModuleId(std::span<const uint32_t> spirv) {
     return it->second;
   }
   const uint64_t t0 = PerfNowNs();
-  VkShaderModule module = rex::ui::vulkan::util::CreateShaderModule(
-      vulkan_device_, spirv.data(), spirv.size_bytes());
+  VkShaderModule module = CreateGuestShaderModule(vulkan_device_, spirv);
   if (module == VK_NULL_HANDLE) {
     REXLOG_ERROR("PipelineCache: vkCreateShaderModule failed ({} words)", spirv.size());
     return 0u;

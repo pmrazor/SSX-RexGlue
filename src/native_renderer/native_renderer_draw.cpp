@@ -1409,6 +1409,10 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       std::min(scissor.extent[0], render_area_.extent.width - uint32_t(scissor_rect.offset.x));
   scissor_rect.extent.height =
       std::min(scissor.extent[1], render_area_.extent.height - uint32_t(scissor_rect.offset.y));
+  if (debug_tiny_viewport_) {
+    scissor_rect.offset = {0, 0};
+    scissor_rect.extent = {1u, 1u};
+  }
   if (!rec.valid || std::memcmp(&rec.scissor, &scissor_rect, sizeof(scissor_rect)) != 0) {
     dfn.vkCmdSetScissor(cmd, 0, 1, &scissor_rect);
     rec.scissor = scissor_rect;

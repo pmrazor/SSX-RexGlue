@@ -58,6 +58,18 @@ REXCVAR_DEFINE_BOOL(ssx_native_pass_merge, true, "SSX",
                     "pass). Fewer passes matter on tile-based GPUs (Apple Silicon / MoltenVK). "
                     "false = one pass per attachment set change and a separate pass per clear.")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(ssx_native_debug_tiny_viewport, false, "SSX",
+                    "Native renderer diagnostic (renders garbage): clamp every guest draw's "
+                    "scissor to 1x1 pixel so rasterization and pixel shading nearly vanish while "
+                    "vertex shading and primitive binning still run. Compare GPU time / fps "
+                    "with it off to split vertex from pixel cost.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(ssx_native_debug_null_ps, false, "SSX",
+                    "Native renderer diagnostic (renders garbage): replace every guest pixel "
+                    "shader with the translator's depth-only fragment shader, so draws write no "
+                    "color, bind no pixel textures and skip alpha test. Vertex, raster and depth "
+                    "work remain; compare with it off to measure translated pixel shader cost.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(ssx_resolution_scale, 1, "SSX",
                      "Native renderer: integer internal resolution scale (1, 2, or 3). "
                      "When explicitly set, overrides --ssx_resolution.")
@@ -222,6 +234,10 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   presenter_ = presenter;
   perf_on_ = REXCVAR_GET(ssx_native_perf_stats);
   pass_merge_ = REXCVAR_GET(ssx_native_pass_merge);
+  debug_tiny_viewport_ = REXCVAR_GET(ssx_native_debug_tiny_viewport);
+  if (debug_tiny_viewport_) {
+    REXLOG_WARN("NativeRenderer: --ssx_native_debug_tiny_viewport: all draws use a 1x1 scissor");
+  }
   perf_window_start_ns_ = perf_on_ ? PerfNowNs() : 0;
   aniso_override_ = REXCVAR_GET(ssx_native_anisotropic_override);
   submission_tracker_ =

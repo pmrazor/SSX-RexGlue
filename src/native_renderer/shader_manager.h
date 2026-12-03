@@ -322,6 +322,8 @@ class ShaderManager {
   std::unique_ptr<rex::graphics::SpirvShaderTranslator> translator_scaled_;
   std::unique_ptr<rex::ui::vulkan::SpirvToolsContext> spirv_tools_;
   bool spirv_tools_ok_ = false;
+  // --ssx_native_debug_null_ps (diagnostic): use the depth-only PS for every draw.
+  bool debug_null_ps_ = false;
 
   uint64_t next_host_id_ = 1;
   std::unordered_map<uint32_t, std::shared_ptr<GuestVertexShader>> vs_by_addr_;

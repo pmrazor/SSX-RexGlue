@@ -232,6 +232,11 @@ class PipelineCache {
            (uint64_t(textures_pixel) << 16) | uint64_t(samplers_pixel);
   }
   static uint64_t SpirvHash(std::span<const uint32_t> spirv) noexcept;
+  // vkCreateShaderModule for translated guest shaders. Applies the --ssx_native_spirv_relax
+  // diagnostic rewrite (if enabled) to the module contents only; keys and SpirvHash stay those
+  // of the unmodified translation.
+  static VkShaderModule CreateGuestShaderModule(const rex::ui::vulkan::VulkanDevice* device,
+                                                std::span<const uint32_t> spirv);
   // Replaces the (empty) VkPipelineCache with one seeded from already validated disk data.
   // Call only before the guest draws (gpu_mutex_ held, no pre-warm workers running).
   bool SeedVkPipelineCache(std::span<const uint8_t> data);

@@ -11,8 +11,12 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 
 #include <xxh3.h>
+
+#include <rex/cvar.h>
 
 #include <rex/graphics/format/ucode.h>
 #include <rex/graphics/pipeline/shader/spirv.h>
@@ -26,6 +30,14 @@
 #include "native_renderer/perf_stats.h"
 #include "native_renderer/pipeline_cache.h"
 #include "native_renderer/shader_storage.h"
+
+REXCVAR_DEFINE_STRING(
+    ssx_native_spirv_dump, "", "SSX",
+    "Diagnostic: directory to write every guest shader translation the native renderer uses "
+    "(translated or taken from the pre-warm) as <vs|ps>_<ucode hash>_<modification>.spv plus "
+    "the guest ucode disassembly (<vs|ps>_<ucode hash>.ucode.txt). Empty = off.");
+// Defined in native_renderer.cpp.
+REXCVAR_DECLARE(bool, ssx_native_debug_null_ps);
 
 namespace ssx::native {
 
@@ -92,6 +104,36 @@ bool IsKnownFetchOpcode(rex::graphics::ucode::FetchOpcode opcode) noexcept {
       return true;
     default:
       return false;
+  }
+}
+
+// --ssx_native_spirv_dump: write the SPIR-V of a shader translation (and its ucode
+// disassembly) the first time a draw uses it. Called with the ShaderManager mutex held.
+void DumpSpirvTranslation(const rex::graphics::SpirvShader& shader, uint64_t mod_value,
+                          std::span<const uint32_t> words) {
+  const std::string& dir = REXCVAR_GET(ssx_native_spirv_dump);
+  if (dir.empty() || words.empty()) {
+    return;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  const char* stage = shader.type() == rex::graphics::xenos::ShaderType::kPixel ? "ps" : "vs";
+  char name[96];
+  std::snprintf(name, sizeof(name), "%s_%016llX_%016llX.spv", stage,
+                static_cast<unsigned long long>(shader.ucode_data_hash()),
+                static_cast<unsigned long long>(mod_value));
+  std::filesystem::path path = std::filesystem::path(dir) / name;
+  if (std::ofstream f(path, std::ios::binary | std::ios::trunc); f) {
+    f.write(reinterpret_cast<const char*>(words.data()),
+            std::streamsize(words.size_bytes()));
+  }
+  std::snprintf(name, sizeof(name), "%s_%016llX.ucode.txt", stage,
+                static_cast<unsigned long long>(shader.ucode_data_hash()));
+  path = std::filesystem::path(dir) / name;
+  if (!shader.ucode_disassembly().empty() && !std::filesystem::exists(path, ec)) {
+    if (std::ofstream f(path, std::ios::binary | std::ios::trunc); f) {
+      f << shader.ucode_disassembly();
+    }
   }
 }
 
@@ -565,6 +607,11 @@ void ShaderManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devic
   vulkan_device_ = vulkan_device;
   scale_x_ = scale_x ? scale_x : 1u;
   scale_y_ = scale_y ? scale_y : 1u;
+  debug_null_ps_ = REXCVAR_GET(ssx_native_debug_null_ps);
+  if (debug_null_ps_) {
+    REXLOG_WARN("ShaderManager: --ssx_native_debug_null_ps: guest pixel shaders are replaced by "
+                "the depth-only fragment shader");
+  }
   // Re-create translators if device features weren't known yet or scale changed.
   translator_1x_.reset();
   translator_scaled_.reset();
@@ -1041,6 +1088,7 @@ std::span<const uint32_t> ShaderManager::GetOrTranslateSpirvLocked(
   if (auto it = entry.spirv_by_mod.find(mod_value); it != entry.spirv_by_mod.end()) {
     if (!entry.prewarmed_mods.empty() && entry.prewarmed_mods.erase(mod_value)) {
       GuestCreation().prewarm_shader_hits.fetch_add(1, std::memory_order_relaxed);
+      DumpSpirvTranslation(*entry.shader, mod_value, it->second);
     }
     return it->second;
   }
@@ -1074,6 +1122,7 @@ std::span<const uint32_t> ShaderManager::GetOrTranslateSpirvLocked(
   ShaderStorage::Get().RecordShader(entry.shader->type(), entry.scale_x, entry.scale_y,
                                     entry.shader->ucode_data_hash(), entry.shader->ucode_data(),
                                     mod_value, PipelineCache::SpirvHash(it->second));
+  DumpSpirvTranslation(*entry.shader, mod_value, it->second);
   return it->second;
 }
 
@@ -1173,7 +1222,7 @@ bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
   CachedSpirvEntry* ps_entry = nullptr;
   uint32_t param_gen_pos = UINT32_MAX;
   uint32_t interpolator_mask = 0u;
-  if (ps && !ps->ucode_words.empty()) {
+  if (ps && !ps->ucode_words.empty() && !debug_null_ps_) {
     ps_entry = GetOrAnalyzeShaderLocked(rex::graphics::xenos::ShaderType::kPixel, ps->ucode_hash,
                                         ps->ucode_words, eff_sx, eff_sy);
     if (ps_entry) {

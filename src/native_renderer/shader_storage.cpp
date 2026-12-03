@@ -680,8 +680,7 @@ void ShaderStorage::PrewarmMain() {
   const VkDevice vk_device = device_->device();
   std::unordered_map<uint64_t, VkShaderModule> modules;
   for (const auto& [h, words] : spirv_by_hash) {
-    const VkShaderModule m =
-        rex::ui::vulkan::util::CreateShaderModule(device_, words.data(), words.size() * 4u);
+    const VkShaderModule m = PipelineCache::CreateGuestShaderModule(device_, words);
     if (m != VK_NULL_HANDLE) {
       modules.emplace(h, m);
     }

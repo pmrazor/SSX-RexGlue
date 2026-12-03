@@ -45,6 +45,8 @@ REXCVAR_DECLARE(std::string, ssx_native_resolve_dump);
 REXCVAR_DECLARE(bool, ssx_native_draws);
 REXCVAR_DECLARE(bool, ssx_native_perf_stats);
 REXCVAR_DECLARE(bool, ssx_native_pass_merge);
+REXCVAR_DECLARE(bool, ssx_native_debug_tiny_viewport);
+REXCVAR_DECLARE(bool, ssx_native_debug_null_ps);
 REXCVAR_DECLARE(int32_t, ssx_native_anisotropic_override);
 REXCVAR_DECLARE(int32_t, ssx_resolution_scale);
 REXCVAR_DECLARE(std::string, ssx_resolution);
@@ -372,6 +374,8 @@ class NativeRenderer {
   PendingClear pending_clear_;
   // --ssx_native_pass_merge (read at initialization).
   bool pass_merge_ = true;
+  // --ssx_native_debug_tiny_viewport (diagnostic): 1x1 scissor on every draw.
+  bool debug_tiny_viewport_ = false;
   // Draws recorded in the active render pass (--ssx_native_gpu_timing pass labels).
   uint32_t current_pass_draws_ = 0;
 

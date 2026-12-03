@@ -203,6 +203,19 @@ clears into the next pass on the same targets with `LOAD_OP_CLEAR`, skips depth-
 that write nothing, and leaves resolve sources in the transfer layout until the next pass; fewer
 passes matter on tile-based GPUs such as Apple Silicon / MoltenVK; `false` restores one pass per
 attachment-set change and a separate pass per clear),
+macOS / MoltenVK GPU-cost A/B diagnostics (with `--ssx_renderer=native`; all off by default,
+init-only, and the first three render wrong images on purpose):
+`--ssx_native_debug_tiny_viewport` (1x1 scissor on every draw: pixel work vanishes, vertex
+shading and binning remain), `--ssx_native_debug_null_ps` (every guest pixel shader is replaced
+by the depth-only fragment shader: no color writes, no pixel textures, no alpha test),
+`--ssx_native_spirv_relax=MASK` (rewrites translated guest SPIR-V before
+`vkCreateShaderModule`: `1` drops `NoContraction` decorations, which SPIRV-Cross / MoltenVK turn
+into calls to `[[clang::optnone]]` `spvFAdd` / `spvFMul` helpers, `2` drops the
+`SignedZeroInfNanPreserve` execution mode so MoltenVK compiles with fast math, `4` drops
+`DenormFlushToZero` / `RoundingModeRTE`, `8` drops `Invariant`; may change rounding / NaN
+results), `--ssx_native_spirv_dump=<dir>` (writes every translation the renderer uses as
+`<vs|ps>_<ucode hash>_<modification>.spv` plus `<vs|ps>_<ucode hash>.ucode.txt`; convert with
+`spirv-cross --msl`),
 `--ssx_native_vs_patch_test` (with `--ssx_renderer=xenos`, verifies byte-for-byte
 parity between the host vertex-fetch/interpolator patcher and guest `d3d9.lib` across
 all draws, reporting match/mismatch counts at shutdown and in `ssx_d3d_trace.txt`),
