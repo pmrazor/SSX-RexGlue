@@ -197,6 +197,12 @@ passes, resolves, EDRAM alias transfers, texture-load compute, present and unbra
 `other`, plus the top 8 pass labels by GPU ms/frame with size/format/MSAA/depth format and
 draws per pass; timestamps are written outside render passes, so it also works on MoltenVK /
 Apple Silicon; off by default and creates no query pools when off),
+`--ssx_native_pass_merge` (default `true`; with `--ssx_renderer=native`, reduces render passes:
+keeps a draw or clear that needs only some of the active pass's attachments in that pass, defers
+clears into the next pass on the same targets with `LOAD_OP_CLEAR`, skips depth-test-only draws
+that write nothing, and leaves resolve sources in the transfer layout until the next pass; fewer
+passes matter on tile-based GPUs such as Apple Silicon / MoltenVK; `false` restores one pass per
+attachment-set change and a separate pass per clear),
 `--ssx_native_vs_patch_test` (with `--ssx_renderer=xenos`, verifies byte-for-byte
 parity between the host vertex-fetch/interpolator patcher and guest `d3d9.lib` across
 all draws, reporting match/mismatch counts at shutdown and in `ssx_d3d_trace.txt`),

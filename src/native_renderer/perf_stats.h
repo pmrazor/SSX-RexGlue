@@ -47,6 +47,26 @@ inline constexpr std::array<const char*, size_t(PerfStage::kCount)> kPerfStageNa
     "record", "other",      "clear",  "resolve",  "swap",     "fence_w", "fence_q",
 };
 
+// Why a render pass ended (--ssx_native_perf_stats "pass ends" line).
+enum class PassEnd : uint32_t {
+  kTargets,      // next draw / clear binds a different color or depth target
+  kSubset,       // next draw / clear needs only some of the pass's attachments
+  kSuperset,     // next draw needs an attachment the pass does not have
+  kSync,         // same attachments, but their EDRAM tiles need an alias transfer
+  kClear,        // ClearF / resolve clear (partial clear sync or a new clear pass)
+  kResolve,      // resolve copy (copies cannot run inside a render pass)
+  kTextureLoad,  // texture upload / untile compute
+  kRtCreate,     // a render target is created
+  kSubmit,       // command buffer submission (swap, fences, ring space)
+  kOther,
+  kCount,
+};
+
+inline constexpr std::array<const char*, size_t(PassEnd::kCount)> kPassEndNames = {
+    "targets", "subset", "superset", "sync", "clear",
+    "resolve", "texload", "rtcreate", "submit", "other",
+};
+
 inline uint64_t PerfNowNs() noexcept {
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                       std::chrono::steady_clock::now().time_since_epoch())
@@ -69,6 +89,14 @@ struct PerfCounters {
   uint64_t fence_query_submits = 0;  // IsFencePending flushing an open batch
   uint64_t oos_submits = 0;          // ring / descriptor pool full during a draw
   uint64_t render_passes = 0;
+  uint64_t empty_passes = 0;             // passes ended without a draw (clear-only)
+  std::array<uint64_t, size_t(PassEnd::kCount)> pass_ends{};
+  uint64_t no_effect_draws = 0;          // skipped: nothing written, no visibility query
+  uint64_t merged_draws = 0;             // draws kept in the pass by attachment widening
+  uint64_t inpass_clears = 0;            // clears recorded inside the active pass
+  uint64_t deferred_clears = 0;          // clears deferred to the next pass begin
+  uint64_t folded_clears = 0;            // ... of which folded into a draw pass
+  uint64_t load_op_clears = 0;           // attachments begun with LOAD_OP_CLEAR
   uint64_t frames = 0;
   uint64_t vertex_streams = 0;        // vertex fetch constants uploaded
   uint64_t vertex_range_streams = 0;  // ... of which only the referenced index range

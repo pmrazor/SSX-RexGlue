@@ -591,7 +591,7 @@ bool NativeRenderer::GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, bo
       mru_rt = rt;
       return rt;
     }
-    EndRenderingLocked();
+    EndRenderingLocked(PassEnd::kRtCreate);
     RenderTarget* rt = render_target_manager_->GetOrCreate(key, cmd);
     if (rt) {
       mru_key = key;
@@ -731,6 +731,18 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   const bool need_depth = normalized_depth.z_enable || normalized_depth.stencil_enable;
   if (!need_color && !need_depth) {
     ++stats_.draws_no_rasterization;
+    return DrawResult::kSkipped;
+  }
+  // A depth-test-only draw with color writes masked, no depth / stencil writes and no
+  // visibility query (a guest occlusion-style test the native renderer has no query
+  // for) changes nothing; skipping it avoids a depth-only render pass and the pass
+  // break back to the color target.
+  if (pass_merge_ && !need_color && !(normalized_depth.z_enable && normalized_depth.z_write_enable) &&
+      !normalized_depth.stencil_enable && !regs.Get<reg::PA_SC_VIZ_QUERY>().viz_query_ena) {
+    ++stats_.draws_no_effect;
+    if (perf_on_) {
+      ++perf_.no_effect_draws;
+    }
     return DrawResult::kSkipped;
   }
 
@@ -1186,6 +1198,17 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   }
   lap.Mark(PerfStage::kConstantUpload);
 
+  // --- Pass attachments -------------------------------------------------------------
+  // With --ssx_native_pass_merge a draw that needs only some of the active pass's
+  // attachments (depth test off, or color writes masked) stays in that pass; the unused
+  // attachment is carried along with depth test off / color write mask 0. The pipeline
+  // formats must match the pass's attachments.
+  RenderTarget* pass_color = color_rt;
+  RenderTarget* pass_depth = depth_rt;
+  if (pass_merge_ && WidenToCurrentPassLocked(pass_color, pass_depth) && perf_on_) {
+    ++perf_.merged_draws;
+  }
+
   // --- Pipeline ------------------------------------------------------------------
   const auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
   uint32_t polygon_mode = VK_POLYGON_MODE_FILL;
@@ -1238,14 +1261,18 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
         std::memcpy(stencil_back_ops, stencil_front_ops, sizeof(stencil_back_ops));
       }
     }
-    depth_format = uint32_t(depth_rt->format);
+  }
+  if (pass_depth) {
+    depth_format = uint32_t(pass_depth->format);
   }
   uint32_t color_format = 0;
   uint32_t color_write_mask = 0;
   bool blend_enable = false;
   uint32_t blend_params[6] = {};
+  if (pass_color) {
+    color_format = uint32_t(pass_color->format);
+  }
   if (color_rt) {
-    color_format = uint32_t(color_rt->format);
     color_write_mask = color_mask & 0xFu;
     if (color_write_mask) {
       const auto blend = regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[0]);
@@ -1311,7 +1338,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   const AliasOp color_op =
       full_color_overwrite ? AliasOp::kDrawPossibleOverwrite : AliasOp::kDrawRead;
   lap.Mark(PerfStage::kRecord);
-  if (!BeginRenderingLocked(color_rt, color_rt != nullptr, color_op, depth_rt, depth_written,
+  if (!BeginRenderingLocked(pass_color, color_rt != nullptr, color_op, pass_depth, depth_written,
                             stencil_written)) {
     return DrawResult::kFailed;
   }
@@ -1532,10 +1559,31 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
     x2 = std::min(x2, int32_t(LoadGuestU32(base, dev + dev_offsets::kScissorRect + 8)));
     y2 = std::min(y2, int32_t(LoadGuestU32(base, dev + dev_offsets::kScissorRect + 12)));
   }
+  VkClearColorValue color_value{};
+  if (clear_color && IsPlausibleGuestAddr(color_addr)) {
+    for (uint32_t c = 0; c < 4; ++c) {
+      color_value.float32[c] = LoadGuestF32(base, color_addr + c * 4u);
+    }
+  }
+  ClearTargetsLocked(clear_color ? color_rt : nullptr,
+                     (clear_depth || clear_stencil) ? depth_rt : nullptr, clear_color,
+                     clear_depth, clear_stencil, x1, y1, x2, y2, color_value, z, stencil, flags);
+}
+
+void NativeRenderer::ClearTargetsLocked(RenderTarget* color_rt, RenderTarget* depth_rt,
+                                        bool clear_color, bool clear_depth, bool clear_stencil,
+                                        int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                                        const VkClearColorValue& color_value, float z,
+                                        uint32_t stencil, uint32_t log_flags) {
+  RenderTarget* size_rt = clear_color ? color_rt : depth_rt;
+  if (!size_rt) {
+    return;
+  }
   const HostRect2D host_clear = ScaleGuestRectToRenderTarget(*size_rt, x1, y1, x2, y2);
   if (host_clear.width == 0 || host_clear.height == 0) {
     return;
   }
+  const bool stencil_nonzero = (stencil & 0xFFu) != 0u;
   const bool need_end_for_sync =
       (clear_color && render_target_manager_->NeedsPartialClearSync(*color_rt, x1, y1, x2, y2,
                                                                     false, false)) ||
@@ -1543,7 +1591,7 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
        render_target_manager_->NeedsPartialClearSync(*depth_rt, x1, y1, x2, y2, clear_depth,
                                                      clear_stencil));
   if (need_end_for_sync) {
-    EndRenderingLocked();
+    EndRenderingLocked(PassEnd::kClear);
   }
   VkCommandBuffer cmd = slots_[current_slot_].cmd;
   VkDescriptorPool pool = slots_[current_slot_].transient_pool;
@@ -1553,12 +1601,73 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
   }
   if (clear_depth || clear_stencil) {
     render_target_manager_->PrepareForClear(*depth_rt, x1, y1, x2, y2, clear_depth, clear_stencil,
-                                            (stencil & 0xFFu) != 0u, cmd, pool);
+                                            stencil_nonzero, cmd, pool);
   }
   RenderTarget* active_c = clear_color ? color_rt : nullptr;
   RenderTarget* active_d = (clear_depth || clear_stencil) ? depth_rt : nullptr;
+  VkClearDepthStencilValue ds_value{};
+  ds_value.depth = std::clamp(z, 0.0f, 1.0f);
+  ds_value.stencil = stencil & 0xFFu;
+  const bool log_clear = ShouldLogDrawsLocked();
+
+  if (pass_merge_) {
+    RenderTarget* pass_c = active_c;
+    RenderTarget* pass_d = active_d;
+    const bool in_active_pass =
+        rendering_active_ && ((pass_c == active_color_ && pass_d == active_depth_) ||
+                              WidenToCurrentPassLocked(pass_c, pass_d));
+    if (!in_active_pass) {
+      // Defer the clear: the next draw pass on these targets begins with it
+      // (LOAD_OP_CLEAR when it covers the whole attachment), anything else gives it
+      // its own pass first (EndRenderingLocked).
+      EndRenderingLocked(PassEnd::kClear);
+      const VkExtent2D area = {std::min(active_c ? active_c->width : UINT32_MAX,
+                                        active_d ? active_d->width : UINT32_MAX),
+                               std::min(active_c ? active_c->height : UINT32_MAX,
+                                        active_d ? active_d->height : UINT32_MAX)};
+      const int32_t hx1 = std::min(host_clear.x, int32_t(area.width));
+      const int32_t hy1 = std::min(host_clear.y, int32_t(area.height));
+      const int32_t hx2 =
+          std::min(host_clear.x + int32_t(host_clear.width), int32_t(area.width));
+      const int32_t hy2 =
+          std::min(host_clear.y + int32_t(host_clear.height), int32_t(area.height));
+      if (hx2 <= hx1 || hy2 <= hy1) {
+        return;
+      }
+      PendingClear& pc = pending_clear_;
+      pc = PendingClear{};
+      pc.valid = true;
+      pc.color = active_c;
+      pc.depth = active_d;
+      pc.clear_color = clear_color;
+      pc.clear_depth = clear_depth;
+      pc.clear_stencil = clear_stencil;
+      pc.stencil_written = clear_stencil && stencil_nonzero;
+      pc.color_value = color_value;
+      pc.ds_value = ds_value;
+      pc.rect.offset = {hx1, hy1};
+      pc.rect.extent = {uint32_t(hx2 - hx1), uint32_t(hy2 - hy1)};
+      if (perf_on_) {
+        ++perf_.deferred_clears;
+      }
+      if (log_clear) {
+        REXLOG_INFO(
+            "clear f{} flags=0x{:X} rect=({},{})-({},{}) color=({:.3f},{:.3f},{:.3f},{:.3f}) "
+            "z={} (deferred)",
+            frame_index_, log_flags, hx1, hy1, hx2, hy2, color_value.float32[0],
+            color_value.float32[1], color_value.float32[2], color_value.float32[3], z);
+      }
+      return;
+    }
+    // The active pass has the cleared attachments: clear inside it.
+    active_c = pass_c;
+    active_d = pass_d;
+    if (perf_on_) {
+      ++perf_.inpass_clears;
+    }
+  }
   if (!BeginRenderingLocked(active_c, clear_color, AliasOp::kDrawPossibleOverwrite, active_d,
-                            clear_depth, clear_stencil && (stencil & 0xFFu) != 0u)) {
+                            clear_depth, clear_stencil && stencil_nonzero)) {
     return;
   }
   const int32_t hx1 = std::min(host_clear.x, int32_t(render_area_.extent.width));
@@ -1577,18 +1686,13 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
     VkClearAttachment& a = attachments[attachment_count++];
     a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     a.colorAttachment = 0;
-    if (IsPlausibleGuestAddr(color_addr)) {
-      for (uint32_t c = 0; c < 4; ++c) {
-        a.clearValue.color.float32[c] = LoadGuestF32(base, color_addr + c * 4u);
-      }
-    }
+    a.clearValue.color = color_value;
   }
   if (clear_depth || clear_stencil) {
     VkClearAttachment& a = attachments[attachment_count++];
     a.aspectMask = (clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) |
                    (clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
-    a.clearValue.depthStencil.depth = std::clamp(z, 0.0f, 1.0f);
-    a.clearValue.depthStencil.stencil = stencil & 0xFFu;
+    a.clearValue.depthStencil = ds_value;
   }
   VkClearRect clear_rect{};
   clear_rect.rect.offset = {hx1, hy1};
@@ -1597,13 +1701,10 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
   clear_rect.layerCount = 1;
   vulkan_device_->functions().vkCmdClearAttachments(slots_[current_slot_].cmd, attachment_count,
                                                     attachments, 1, &clear_rect);
-  if (ShouldLogDrawsLocked()) {
+  if (log_clear) {
     REXLOG_INFO("clear f{} flags=0x{:X} rect=({},{})-({},{}) color=({:.3f},{:.3f},{:.3f},{:.3f}) z={}",
-                frame_index_, flags, hx1, hy1, hx2, hy2,
-                clear_color ? attachments[0].clearValue.color.float32[0] : 0.0f,
-                clear_color ? attachments[0].clearValue.color.float32[1] : 0.0f,
-                clear_color ? attachments[0].clearValue.color.float32[2] : 0.0f,
-                clear_color ? attachments[0].clearValue.color.float32[3] : 0.0f, z);
+                frame_index_, log_flags, hx1, hy1, hx2, hy2, color_value.float32[0],
+                color_value.float32[1], color_value.float32[2], color_value.float32[3], z);
   }
 }
 
@@ -1727,7 +1828,7 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
         const xenos::xe_gpu_texture_fetch_t fetch =
             TextureManager::ReadFetchConstantFromD3DTexture(base, dest_texture);
         const FetchExtent fetch_extent = GetFetchExtent(fetch);
-        EndRenderingLocked();
+        EndRenderingLocked(PassEnd::kResolve);
         VkCommandBuffer cmd = slots_[current_slot_].cmd;
         // EDRAM aliasing: transfer any newer overlapping tiles into `src`, or resolve directly
         // from a 1x color alias when the whole source rect was last written there.
@@ -1770,7 +1871,12 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
         if (gpu_timing) {
           GpuTiming().End(cmd);
         }
-        render_target_manager_->TransitionToAttachment(*copy_src, cmd);
+        if (!pass_merge_) {
+          // Otherwise the source stays in TRANSFER_SRC until the next pass that binds it
+          // (BeginRenderingCoreLocked / EDRAM transfers transition it on use), so
+          // back-to-back resolves of one target skip two layout barriers each.
+          render_target_manager_->TransitionToAttachment(*copy_src, cmd);
+        }
         if (!ok) {
           ++stats_.resolves_failed;
         }
@@ -1820,63 +1926,15 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
     const int32_t cgx2 = std::clamp(raw_x2, cgx1, int32_t(clear_rt->guest_width));
     const int32_t cgy2 = std::clamp(raw_y2, cgy1, int32_t(clear_rt->guest_height));
     if (cgx2 > cgx1 && cgy2 > cgy1) {
-      const bool need_end_for_sync =
-          (do_clear_color && render_target_manager_->NeedsPartialClearSync(
-                                 *color_rt, cgx1, cgy1, cgx2, cgy2, false, false)) ||
-          (do_clear_ds && render_target_manager_->NeedsPartialClearSync(
-                              *depth_rt, cgx1, cgy1, cgx2, cgy2, true, true));
-      if (need_end_for_sync) {
-        EndRenderingLocked();
-      }
-      VkCommandBuffer cmd = slots_[current_slot_].cmd;
-      VkDescriptorPool pool = slots_[current_slot_].transient_pool;
-      if (do_clear_color) {
-        render_target_manager_->PrepareForClear(*color_rt, cgx1, cgy1, cgx2, cgy2, false, false,
-                                                false, cmd, pool);
-      }
-      if (do_clear_ds) {
-        render_target_manager_->PrepareForClear(*depth_rt, cgx1, cgy1, cgx2, cgy2, true, true,
-                                                (clear_stencil & 0xFFu) != 0u, cmd, pool);
-      }
-      if (BeginRenderingLocked(do_clear_color ? color_rt : nullptr, do_clear_color,
-                               AliasOp::kDrawPossibleOverwrite, do_clear_ds ? depth_rt : nullptr,
-                               do_clear_ds, do_clear_ds && (clear_stencil & 0xFFu) != 0u)) {
-        const HostRect2D host_clear =
-            ScaleGuestRectToRenderTarget(*clear_rt, cgx1, cgy1, cgx2, cgy2);
-        const int32_t cx1 = std::min(host_clear.x, int32_t(render_area_.extent.width));
-        const int32_t cy1 = std::min(host_clear.y, int32_t(render_area_.extent.height));
-        const int32_t cx2 =
-            std::min(host_clear.x + int32_t(host_clear.width), int32_t(render_area_.extent.width));
-        const int32_t cy2 = std::min(host_clear.y + int32_t(host_clear.height),
-                                     int32_t(render_area_.extent.height));
-        if (cx2 > cx1 && cy2 > cy1) {
-          VkClearAttachment attachments[2] = {};
-          uint32_t attachment_count = 0;
-          if (do_clear_color) {
-            VkClearAttachment& a = attachments[attachment_count++];
-            a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            a.colorAttachment = 0;
-            if (IsPlausibleGuestAddr(clear_color_addr)) {
-              for (uint32_t c = 0; c < 4; ++c) {
-                a.clearValue.color.float32[c] = LoadGuestF32(base, clear_color_addr + c * 4u);
-              }
-            }
-          }
-          if (do_clear_ds) {
-            VkClearAttachment& a = attachments[attachment_count++];
-            a.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-            a.clearValue.depthStencil.depth = std::clamp(clear_z, 0.0f, 1.0f);
-            a.clearValue.depthStencil.stencil = clear_stencil & 0xFFu;
-          }
-          VkClearRect clear_rect{};
-          clear_rect.rect.offset = {cx1, cy1};
-          clear_rect.rect.extent = {uint32_t(cx2 - cx1), uint32_t(cy2 - cy1)};
-          clear_rect.baseArrayLayer = 0;
-          clear_rect.layerCount = 1;
-          vulkan_device_->functions().vkCmdClearAttachments(
-              slots_[current_slot_].cmd, attachment_count, attachments, 1, &clear_rect);
+      VkClearColorValue color_value{};
+      if (do_clear_color && IsPlausibleGuestAddr(clear_color_addr)) {
+        for (uint32_t c = 0; c < 4; ++c) {
+          color_value.float32[c] = LoadGuestF32(base, clear_color_addr + c * 4u);
         }
       }
+      ClearTargetsLocked(do_clear_color ? color_rt : nullptr, do_clear_ds ? depth_rt : nullptr,
+                         do_clear_color, do_clear_ds, do_clear_ds, cgx1, cgy1, cgx2, cgy2,
+                         color_value, clear_z, clear_stencil, flags);
     }
   }
 }

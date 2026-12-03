@@ -190,6 +190,9 @@ class TextureManager {
   // Called right before upload commands are recorded into an external command
   // buffer (lets the native renderer end dynamic rendering lazily).
   void SetPreRecordHook(std::function<void()> hook) { pre_record_hook_ = std::move(hook); }
+  // Resolve copies synchronize the destination texture with the shader stages that sample
+  // it (vertex / fragment / compute) instead of ALL_COMMANDS (--ssx_native_pass_merge).
+  void SetNarrowResolveBarriers(bool narrow) { narrow_resolve_barriers_ = narrow; }
 
   // True if the texture described by `fetch` is backed by a GPU-written
   // (resolved) image.
@@ -482,6 +485,7 @@ class TextureManager {
   uint64_t current_frame_ = 1;
 
   std::function<void()> pre_record_hook_;
+  bool narrow_resolve_barriers_ = false;
   uint64_t resolve_copies_ = 0;
   uint64_t resolve_failures_ = 0;
   std::array<uint64_t, size_t(ResolveFailureReason::kCount)> resolve_failures_by_reason_{};

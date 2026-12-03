@@ -51,6 +51,13 @@ REXCVAR_DEFINE_BOOL(ssx_native_perf_stats, false, "SSX",
                     "Native renderer: log guest-thread cost per second (frames, draws, us per "
                     "draw inside the draw hooks with a per-stage breakdown, clears, resolves, "
                     "swap and fence waits).");
+REXCVAR_DEFINE_BOOL(ssx_native_pass_merge, true, "SSX",
+                    "Native renderer: reduce render passes (keep the pass when a draw or clear "
+                    "needs only some of its attachments, defer clears into the next pass with "
+                    "LOAD_OP_CLEAR, leave resolve sources in the transfer layout until the next "
+                    "pass). Fewer passes matter on tile-based GPUs (Apple Silicon / MoltenVK). "
+                    "false = one pass per attachment set change and a separate pass per clear.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(ssx_resolution_scale, 1, "SSX",
                      "Native renderer: integer internal resolution scale (1, 2, or 3). "
                      "When explicitly set, overrides --ssx_resolution.")
@@ -214,6 +221,7 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   vulkan_device_ = vulkan_device;
   presenter_ = presenter;
   perf_on_ = REXCVAR_GET(ssx_native_perf_stats);
+  pass_merge_ = REXCVAR_GET(ssx_native_pass_merge);
   perf_window_start_ns_ = perf_on_ ? PerfNowNs() : 0;
   aniso_override_ = REXCVAR_GET(ssx_native_anisotropic_override);
   submission_tracker_ =
@@ -252,7 +260,8 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
     REXLOG_ERROR("NativeRenderer: Failed to initialize TextureManager");
     return false;
   }
-  texture_manager_->SetPreRecordHook([this]() { EndRenderingLocked(); });
+  texture_manager_->SetPreRecordHook([this]() { EndRenderingLocked(PassEnd::kTextureLoad); });
+  texture_manager_->SetNarrowResolveBarriers(pass_merge_);
 
   const uint32_t shared_memory_binding_count =
       uint32_t(1) << rex::graphics::SpirvShaderTranslator::GetSharedMemoryStorageBufferCountLog2(
@@ -694,6 +703,7 @@ bool NativeRenderer::BeginCommandsLocked() {
   }
   cmd_open_ = true;
   rendering_active_ = false;
+  pending_clear_.valid = false;
   active_color_ = nullptr;
   active_depth_ = nullptr;
   active_color_written_ = false;
@@ -734,12 +744,26 @@ bool NativeRenderer::BeginCommandsLocked() {
   return true;
 }
 
-void NativeRenderer::EndRenderingLocked() {
+void NativeRenderer::EndRenderingLocked(PassEnd reason) {
+  if (pending_clear_.valid) {
+    // Nothing folded the clear into a draw pass: give it its own pass now, before
+    // whatever needs the pass ended records its commands.
+    const PendingClear clears = pending_clear_;
+    pending_clear_.valid = false;
+    BeginRenderingCoreLocked(clears.color, clears.clear_color, AliasOp::kDrawPossibleOverwrite,
+                             clears.depth, clears.clear_depth, clears.stencil_written, &clears);
+  }
   if (!rendering_active_) {
     return;
   }
   const VkCommandBuffer cmd = slots_[current_slot_].cmd;
   vulkan_device_->functions().vkCmdEndRendering(cmd);
+  if (perf_on_) {
+    ++perf_.pass_ends[size_t(reason)];
+    if (current_pass_draws_ == 0) {
+      ++perf_.empty_passes;
+    }
+  }
   // GPU timestamp after the pass ends (never inside dynamic rendering, so it
   // also works on MoltenVK). A pass with no draws is attributed to clears.
   GpuTiming().End(cmd, current_pass_draws_);
@@ -753,7 +777,7 @@ bool NativeRenderer::SubmitLocked() {
   if (!cmd_open_) {
     return true;
   }
-  EndRenderingLocked();
+  EndRenderingLocked(PassEnd::kSubmit);
   // Write the frame-end timestamp before vkEndCommandBuffer.
   GpuTiming().EndSubmission();
   const auto& dfn = vulkan_device_->functions();
@@ -832,6 +856,116 @@ bool NativeRenderer::UploadConstantLocked(ConstantUploadCache& cache, const void
   return true;
 }
 
+namespace {
+
+// Render area of a pass with these attachments (the smaller of the two extents).
+VkExtent2D PassExtent(const RenderTarget* color, const RenderTarget* depth) {
+  uint32_t width = UINT32_MAX, height = UINT32_MAX;
+  for (const RenderTarget* rt : {color, depth}) {
+    if (rt) {
+      width = std::min(width, rt->width);
+      height = std::min(height, rt->height);
+    }
+  }
+  return {width, height};
+}
+
+// Whether two targets' EDRAM tile ranges (modulo the EDRAM size) intersect.
+bool EdramRangesOverlap(const RenderTarget& a, const RenderTarget& b) {
+  constexpr uint32_t kTileMask = rex::graphics::xenos::kEdramTileCount - 1u;
+  const uint32_t a_count = a.edram_layout.tile_count;
+  const uint32_t b_count = b.edram_layout.tile_count;
+  if (!a_count || !b_count) {
+    return false;
+  }
+  return ((b.edram_layout.base_tiles - a.edram_layout.base_tiles) & kTileMask) < a_count ||
+         ((a.edram_layout.base_tiles - b.edram_layout.base_tiles) & kTileMask) < b_count;
+}
+
+}  // namespace
+
+PassEnd NativeRenderer::ClassifyPassEndLocked(RenderTarget* color, RenderTarget* depth,
+                                              RenderTarget* pass_color,
+                                              RenderTarget* pass_depth) const {
+  if (color == pass_color && depth == pass_depth) {
+    return PassEnd::kSync;
+  }
+  const bool color_ok = !color || color == pass_color;
+  const bool depth_ok = !depth || depth == pass_depth;
+  if (color_ok && depth_ok) {
+    return PassEnd::kSubset;
+  }
+  if ((!pass_color || color == pass_color) && (!pass_depth || depth == pass_depth)) {
+    return PassEnd::kSuperset;
+  }
+  return PassEnd::kTargets;
+}
+
+bool NativeRenderer::WidenToCurrentPassLocked(RenderTarget*& color,
+                                              RenderTarget*& depth) const {
+  RenderTarget* pass_color;
+  RenderTarget* pass_depth;
+  if (rendering_active_) {
+    pass_color = active_color_;
+    pass_depth = active_depth_;
+  } else if (pending_clear_.valid) {
+    pass_color = pending_clear_.color;
+    pass_depth = pending_clear_.depth;
+  } else {
+    return false;
+  }
+  if ((color && color != pass_color) || (depth && depth != pass_depth) ||
+      (color == pass_color && depth == pass_depth)) {
+    return false;
+  }
+  // The extra attachment is only carried along (not written), but beginning or keeping
+  // the pass must not need an EDRAM transfer into it.
+  if (!color && pass_color && render_target_manager_->NeedsSync(*pass_color)) {
+    return false;
+  }
+  if (!depth && pass_depth && render_target_manager_->NeedsSync(*pass_depth)) {
+    return false;
+  }
+  // The pass's render area must cover the needed targets, or their draws / clears
+  // would be clipped (a depth buffer larger than the color target).
+  const VkExtent2D area = PassExtent(pass_color, pass_depth);
+  for (const RenderTarget* rt : {color, depth}) {
+    if (rt && (area.width < rt->width || area.height < rt->height)) {
+      return false;
+    }
+  }
+  color = pass_color;
+  depth = pass_depth;
+  return true;
+}
+
+bool NativeRenderer::CanFoldPendingClearLocked(RenderTarget* color, RenderTarget* depth) const {
+  const PendingClear& pc = pending_clear_;
+  if ((pc.color && pc.color != color) || (pc.depth && pc.depth != depth)) {
+    return false;
+  }
+  // Beginning the pass may first record EDRAM transfers into an attachment that needs
+  // a sync. That is fine unless the attachment is one of the cleared targets (a partial
+  // clear's preserved pixels) or the transfer could read a cleared target's tiles (the
+  // clear has not executed yet): the ranges must not overlap.
+  for (RenderTarget* rt : {color, depth}) {
+    if (!rt || !render_target_manager_->NeedsSync(*rt)) {
+      continue;
+    }
+    if (rt == pc.color || rt == pc.depth) {
+      return false;
+    }
+    for (const RenderTarget* cleared : {pc.color, pc.depth}) {
+      if (cleared && EdramRangesOverlap(*rt, *cleared)) {
+        return false;
+      }
+    }
+  }
+  const VkExtent2D area = PassExtent(color, depth);
+  return area.width != UINT32_MAX && uint32_t(pc.rect.offset.x) + pc.rect.extent.width <= area.width &&
+         uint32_t(pc.rect.offset.y) + pc.rect.extent.height <= area.height;
+}
+
 bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_written,
                                           AliasOp color_op, RenderTarget* depth,
                                           bool depth_written, bool stencil_written) {
@@ -851,7 +985,35 @@ bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_writte
     }
     return true;
   }
-  EndRenderingLocked();
+  if (pending_clear_.valid && CanFoldPendingClearLocked(color, depth)) {
+    // Begin the draw's pass with the deferred clear folded in.
+    const PendingClear clears = pending_clear_;
+    pending_clear_.valid = false;
+    if (perf_on_) {
+      ++perf_.folded_clears;
+    }
+    return BeginRenderingCoreLocked(color, color_written || (clears.clear_color && clears.color),
+                                    color_op, depth, depth_written || clears.clear_depth,
+                                    stencil_written || clears.stencil_written, &clears);
+  }
+  PassEnd reason = PassEnd::kOther;
+  if (perf_on_) {
+    if (rendering_active_) {
+      reason = ClassifyPassEndLocked(color, depth, active_color_, active_depth_);
+    } else if (pending_clear_.valid) {
+      reason = ClassifyPassEndLocked(color, depth, pending_clear_.color, pending_clear_.depth);
+    }
+  }
+  EndRenderingLocked(reason);
+  return BeginRenderingCoreLocked(color, color_written, color_op, depth, depth_written,
+                                  stencil_written, nullptr);
+}
+
+bool NativeRenderer::BeginRenderingCoreLocked(RenderTarget* color, bool color_written,
+                                              AliasOp color_op, RenderTarget* depth,
+                                              bool depth_written, bool stencil_written,
+                                              const PendingClear* clears) {
+  const bool depth_modified = depth_written || stencil_written;
   VkCommandBuffer cmd = slots_[current_slot_].cmd;
   VkDescriptorPool pool = slots_[current_slot_].transient_pool;
   if (depth) {
@@ -881,11 +1043,39 @@ bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_writte
   info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
   info.renderArea = {{0, 0}, {width, height}};
   info.layerCount = 1;
+  // Folded clear: LOAD_OP_CLEAR for every aspect whose clear covers the whole
+  // attachment (the render area is the whole image), vkCmdClearAttachments after the
+  // pass begins for the rest.
+  bool clear_full = false;
+  if (clears) {
+    clear_full = clears->rect.offset.x == 0 && clears->rect.offset.y == 0 &&
+                 clears->rect.extent.width == width && clears->rect.extent.height == height;
+  }
+  auto covers_image = [&](const RenderTarget* rt) {
+    return clear_full && rt->width == width && rt->height == height;
+  };
+  VkClearAttachment late_clears[2] = {};
+  uint32_t late_clear_count = 0;
+  VkRenderingAttachmentInfo stencil_attachment{};
   if (color) {
     color_attachment.imageView = color->view;
     color_attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     color_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    if (clears && clears->clear_color && clears->color == color) {
+      if (covers_image(color)) {
+        color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        color_attachment.clearValue.color = clears->color_value;
+        if (perf_on_) {
+          ++perf_.load_op_clears;
+        }
+      } else {
+        VkClearAttachment& a = late_clears[late_clear_count++];
+        a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        a.colorAttachment = 0;
+        a.clearValue.color = clears->color_value;
+      }
+    }
     info.colorAttachmentCount = 1;
     info.pColorAttachments = &color_attachment;
   }
@@ -894,8 +1084,38 @@ bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_writte
     depth_attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    stencil_attachment = depth_attachment;
+    if (clears && clears->depth == depth && (clears->clear_depth || clears->clear_stencil)) {
+      VkImageAspectFlags late_aspects = 0;
+      if (clears->clear_depth) {
+        if (covers_image(depth)) {
+          depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+          depth_attachment.clearValue.depthStencil = clears->ds_value;
+        } else {
+          late_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        }
+      }
+      if (clears->clear_stencil) {
+        if (covers_image(depth)) {
+          stencil_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+          stencil_attachment.clearValue.depthStencil = clears->ds_value;
+        } else {
+          late_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        }
+      }
+      if (late_aspects) {
+        VkClearAttachment& a = late_clears[late_clear_count++];
+        a.aspectMask = late_aspects;
+        a.clearValue.depthStencil = clears->ds_value;
+      }
+      if (perf_on_ && late_aspects != ((clears->clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) |
+                                       (clears->clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u))) {
+        ++perf_.load_op_clears;
+      }
+    }
     info.pDepthAttachment = &depth_attachment;
-    info.pStencilAttachment = &depth_attachment;
+    // Same image view and layout; only the load op may differ (depth-only clears).
+    info.pStencilAttachment = &stencil_attachment;
   }
   if (GpuTiming().enabled()) {
     // Label: color size / format / MSAA, then depth size (only when it differs)
@@ -940,6 +1160,25 @@ bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_writte
   active_color_written_ = color && color_written;
   active_depth_written_ = depth && depth_modified;
   render_area_ = info.renderArea;
+  if (late_clear_count) {
+    VkClearRect clear_rect{};
+    clear_rect.rect = clears->rect;
+    clear_rect.baseArrayLayer = 0;
+    clear_rect.layerCount = 1;
+    vulkan_device_->functions().vkCmdClearAttachments(cmd, late_clear_count, late_clears, 1,
+                                                      &clear_rect);
+  }
+  if (ShouldLogDrawsLocked()) {
+    REXLOG_INFO("pass f{} begin c={} d={} {}x{}{}{}", frame_index_,
+                color ? fmt::format("{}x{}@{}/f{}", color->guest_width, color->guest_height,
+                                    color->key.edram_base, color->key.format)
+                      : std::string("-"),
+                depth ? fmt::format("{}x{}@{}/f{}", depth->guest_width, depth->guest_height,
+                                    depth->key.edram_base, depth->key.format)
+                      : std::string("-"),
+                width, height, clears ? " +clear" : "",
+                clears && late_clear_count == 0 ? "(load_op)" : "");
+  }
   return true;
 }
 
@@ -1343,7 +1582,7 @@ bool NativeRenderer::PresentLocked(
   if (!BeginCommandsLocked()) {
     return false;
   }
-  EndRenderingLocked();
+  EndRenderingLocked(PassEnd::kSubmit);
   const auto& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   SubmissionSlot& slot = slots_[current_slot_];
@@ -1606,11 +1845,12 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
   const uint64_t swaps = swap_count_.fetch_add(1, std::memory_order_relaxed) + 1;
   if ((swaps % 600u) == 0u) {
     REXLOG_INFO(
-        "NativeRenderer: swaps={} draws={} (ok={} no_shader={} no_raster={} unsupported_prim={} "
+        "NativeRenderer: swaps={} draws={} (ok={} no_shader={} no_raster={} no_effect={} "
+        "unsupported_prim={} "
         "failed={} oos={}) clears={} resolves={} (failed={}) submissions={} present(fb={} "
         "fallback={}) pipelines={} rts={} ring_hw={} KiB",
         swaps, stats_.draws_total, stats_.draws_done, stats_.draws_no_shader,
-        stats_.draws_no_rasterization, stats_.draws_unsupported_prim, stats_.draws_failed,
+        stats_.draws_no_rasterization, stats_.draws_no_effect, stats_.draws_unsupported_prim, stats_.draws_failed,
         stats_.draws_out_of_space, stats_.clears, stats_.resolves, stats_.resolves_failed,
         stats_.submissions, stats_.presents_frontbuffer, stats_.presents_fallback,
         pipeline_cache_ ? pipeline_cache_->pipeline_count() : 0,
@@ -1700,6 +1940,24 @@ void NativeRenderer::PerfReportLocked() {
       ms_per_frame(ns[size_t(PerfStage::kResolve)]), ms_per_frame(ns[size_t(PerfStage::kSwap)]),
       ms_per_frame(ns[size_t(PerfStage::kFenceWait)]),
       ms_per_frame(ns[size_t(PerfStage::kFenceQuery)]));
+  {
+    std::string ends;
+    for (size_t i = 0; i < size_t(PassEnd::kCount); ++i) {
+      ends += fmt::format(" {}={:.1f}", kPassEndNames[i], double(perf_.pass_ends[i]) / frames);
+    }
+    REXLOG_INFO(
+        "NativeRenderer perf: passes/f={:.1f} empty={:.1f} ends/f:{} | merge={} merged_draws/f={:.1f} "
+        "no_effect_draws/f={:.1f} "
+        "clears/f: in_pass={:.1f} deferred={:.1f} folded={:.1f} load_op_clear={:.1f}",
+        double(perf_.render_passes) / frames, double(perf_.empty_passes) / frames, ends,
+        pass_merge_ ? "on" : "off", double(perf_.merged_draws) / frames,
+        double(perf_.no_effect_draws) / frames,
+        double(perf_.inpass_clears) / frames, double(perf_.deferred_clears) / frames,
+        double(perf_.folded_clears) / frames, double(perf_.load_op_clears) / frames);
+    perf_.pass_ends.fill(0);
+    perf_.empty_passes = perf_.merged_draws = perf_.no_effect_draws = perf_.inpass_clears = perf_.deferred_clears =
+        perf_.folded_clears = perf_.load_op_clears = 0;
+  }
   std::string stages;
   for (size_t i = 0; i < size_t(PerfStage::kDrawOther); ++i) {
     stages += fmt::format("{}={:.2f} ", kPerfStageNames[i], us_per_draw(PerfStage(i)));
@@ -1795,12 +2053,12 @@ void NativeRenderer::LogSummary() const {
   {
     std::lock_guard lock(gpu_mutex_);
     REXLOG_INFO(
-        "NativeRenderer draw summary: draws={} ok={} no_shader={} no_raster={} "
+        "NativeRenderer draw summary: draws={} ok={} no_shader={} no_raster={} no_effect={} "
         "unsupported_prim={} failed={} out_of_space={} clears={} resolves={} (failed={}) "
         "submissions={} present_fb={} present_fallback={} inline_const_syncs(vs={}, ps={})",
         stats_.draws_total, stats_.draws_done, stats_.draws_no_shader,
-        stats_.draws_no_rasterization, stats_.draws_unsupported_prim, stats_.draws_failed,
-        stats_.draws_out_of_space, stats_.clears, stats_.resolves, stats_.resolves_failed,
+        stats_.draws_no_rasterization, stats_.draws_no_effect, stats_.draws_unsupported_prim,
+        stats_.draws_failed, stats_.draws_out_of_space, stats_.clears, stats_.resolves, stats_.resolves_failed,
         stats_.submissions, stats_.presents_frontbuffer, stats_.presents_fallback,
         inline_vs_const_syncs_.load(std::memory_order_relaxed),
         inline_ps_const_syncs_.load(std::memory_order_relaxed));

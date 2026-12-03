@@ -3596,6 +3596,16 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
                                scratch_buffer_, 1, &img_to_buf);
   }
 
+  // The destination was last sampled by draws / the present compute (or written by a
+  // previous resolve or upload, whose barriers end in those stages).
+  constexpr VkPipelineStageFlags kSampleStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  const VkPipelineStageFlags to_dst_src_stage =
+      !narrow_resolve_barriers_ ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+      : entry->current_layout == VK_IMAGE_LAYOUT_UNDEFINED
+          ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+          : (kSampleStages | VK_PIPELINE_STAGE_TRANSFER_BIT);
   VkImageMemoryBarrier to_dst{};
   to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
   to_dst.srcAccessMask =
@@ -3618,9 +3628,11 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
     scratch_to_read.buffer = scratch_buffer_;
     scratch_to_read.offset = 0;
     scratch_to_read.size = depth_copy_bytes;
-    dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &scratch_to_read, 1,
-                             &to_dst);
+    dfn.vkCmdPipelineBarrier(
+        cmd,
+        narrow_resolve_barriers_ ? (to_dst_src_stage | VK_PIPELINE_STAGE_TRANSFER_BIT)
+                                 : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &scratch_to_read, 1, &to_dst);
 
     VkBufferImageCopy buf_to_img{};
     buf_to_img.bufferOffset = 0;
@@ -3632,8 +3644,8 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
     dfn.vkCmdCopyBufferToImage(cmd, scratch_buffer_, entry->image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &buf_to_img);
   } else {
-    dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+    dfn.vkCmdPipelineBarrier(cmd, to_dst_src_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &to_dst);
 
     switch (mode) {
       case Mode::kCopy: {
@@ -3683,8 +3695,10 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
   to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
   to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                           0, 0, nullptr, 0, nullptr, 1, &to_read);
+  dfn.vkCmdPipelineBarrier(
+      cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      narrow_resolve_barriers_ ? kSampleStages : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+      0, nullptr, 1, &to_read);
   entry->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   entry->gpu_resident = true;
   entry->resolved_rb_swapped =

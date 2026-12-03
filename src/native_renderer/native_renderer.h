@@ -44,6 +44,7 @@ REXCVAR_DECLARE(bool, ssx_native_predication_diag);
 REXCVAR_DECLARE(std::string, ssx_native_resolve_dump);
 REXCVAR_DECLARE(bool, ssx_native_draws);
 REXCVAR_DECLARE(bool, ssx_native_perf_stats);
+REXCVAR_DECLARE(bool, ssx_native_pass_merge);
 REXCVAR_DECLARE(int32_t, ssx_native_anisotropic_override);
 REXCVAR_DECLARE(int32_t, ssx_resolution_scale);
 REXCVAR_DECLARE(std::string, ssx_resolution);
@@ -281,9 +282,42 @@ class NativeRenderer {
   bool CreatePresentPipeline();
   bool BeginCommandsLocked();
   bool SubmitLocked();
-  void EndRenderingLocked();
+  // A clear whose render pass has not been begun yet (--ssx_native_pass_merge). The next
+  // pass begin folds it in (LOAD_OP_CLEAR when it covers the whole attachment, else an
+  // in-pass vkCmdClearAttachments); anything else that ends the pass first begins the
+  // clear's own pass (EndRenderingLocked), so the command order stays the same.
+  struct PendingClear {
+    bool valid = false;
+    RenderTarget* color = nullptr;  // attachments of the clear's own pass
+    RenderTarget* depth = nullptr;
+    bool clear_color = false;
+    bool clear_depth = false;
+    bool clear_stencil = false;
+    bool stencil_written = false;  // stencil cleared to a non-zero value
+    VkClearColorValue color_value{};
+    VkClearDepthStencilValue ds_value{};
+    VkRect2D rect{};  // host pixels, inside the clear pass's render area
+  };
+  // Ends the active render pass (if a clear is pending, its pass is begun and ended
+  // first). `reason` is only used for --ssx_native_perf_stats.
+  void EndRenderingLocked(PassEnd reason = PassEnd::kOther);
   bool BeginRenderingLocked(RenderTarget* color, bool color_written, AliasOp color_op,
                             RenderTarget* depth, bool depth_written, bool stencil_written);
+  bool BeginRenderingCoreLocked(RenderTarget* color, bool color_written, AliasOp color_op,
+                                RenderTarget* depth, bool depth_written, bool stencil_written,
+                                const PendingClear* clears);
+  // Pass merge: if the active (or pending clear) pass has every attachment in
+  // (color, depth) plus others that need no EDRAM sync and its render area covers the
+  // needed targets, widens (color, depth) to that pass's attachments and returns true.
+  bool WidenToCurrentPassLocked(RenderTarget*& color, RenderTarget*& depth) const;
+  bool CanFoldPendingClearLocked(RenderTarget* color, RenderTarget* depth) const;
+  PassEnd ClassifyPassEndLocked(RenderTarget* color, RenderTarget* depth,
+                                RenderTarget* pass_color, RenderTarget* pass_depth) const;
+  // Clears the guest rect of the given targets (ClearF and the resolve clear flags).
+  void ClearTargetsLocked(RenderTarget* color_rt, RenderTarget* depth_rt, bool clear_color,
+                          bool clear_depth, bool clear_stencil, int32_t gx1, int32_t gy1,
+                          int32_t gx2, int32_t gy2, const VkClearColorValue& color_value,
+                          float z, uint32_t stencil, uint32_t log_flags);
   void InvalidateConstantCachesLocked();
   void AttachMemoryLocked(rex::memory::Memory* memory);
   const DrawShaderEntry* ResolveCachedDrawShadersLocked(
@@ -335,6 +369,9 @@ class NativeRenderer {
   bool active_color_written_ = false;
   bool active_depth_written_ = false;
   VkRect2D render_area_{};
+  PendingClear pending_clear_;
+  // --ssx_native_pass_merge (read at initialization).
+  bool pass_merge_ = true;
   // Draws recorded in the active render pass (--ssx_native_gpu_timing pass labels).
   uint32_t current_pass_draws_ = 0;
 
@@ -411,6 +448,8 @@ class NativeRenderer {
     uint64_t draws_done = 0;
     uint64_t draws_no_shader = 0;
     uint64_t draws_no_rasterization = 0;
+    // No color, depth or stencil writes and no visibility query (--ssx_native_pass_merge).
+    uint64_t draws_no_effect = 0;
     uint64_t draws_unsupported_prim = 0;
     uint64_t draws_failed = 0;
     uint64_t draws_out_of_space = 0;

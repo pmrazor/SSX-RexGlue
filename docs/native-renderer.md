@@ -516,6 +516,24 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
   required for MoltenVK on Apple Silicon; results are read with `vkGetQueryPoolResults`
   without `WAIT` only after the slot's fence has completed. The once-per-second report is
   independent of `--ssx_native_perf_stats`; when the cvar is off no query pools exist.
+- **macOS render-pass overhead (`--ssx_native_pass_merge`, default `true`):** an M1 Pro race
+  ran at ~25-27 fps with a 33-39 ms GPU frame (`--ssx_native_gpu_timing`): render passes
+  25-30 ms over 44-75 passes/frame, resolves 1.8-2.2 ms (46/f), EDRAM transfers 2.1-2.5 ms
+  (3/f), unbracketed 3.4-5 ms, while the draw hooks cost only ~1.3 ms/frame of CPU. The same
+  race on an RTX 4070 is ~3.6 ms (passes 1.9, resolves 1.4, transfers 0.2). Top Mac passes:
+  `1280x720 k_8_8_8_8 +D24FS8` 14-15 ms over 8-17 passes (post-tonemap LDR 3D: foliage /
+  particles; 0.8 ms on Windows), the main HDR `k_2_10_10_10_FLOAT +D24FS8` pass 5-6 ms
+  (0.34), and nine 1-draw `128x128 k_8_8_8_8` passes at ~0.23 ms each, i.e. a large fixed
+  cost per pass on the tile-based GPU. The pass-end breakdown (`--ssx_native_perf_stats`)
+  shows that ~44 of the race's passes end at a resolve copy (shadow cascades, snow-trail 3D
+  slices, luminance / bloom chains, post-FX ping-pong), which no Vulkan reordering can
+  remove; the rest came from depth-only ClearF passes, depth-test-only draws with no writes,
+  and draws needing a subset of the pass's attachments. Pass merge removes those (57.5 →
+  50.5 passes/frame on Windows, clear-only passes 3 → 1, 12 attachments/frame begun with
+  `LOAD_OP_CLEAR`); see AGENTS.md "Native renderer performance" for the rules. Still open:
+  `STORE_OP_DONT_CARE` / `LOAD_OP_DONT_CARE` need proof that EDRAM aliases never read the
+  contents (not done), and on MoltenVK timestamps can only be sampled at encoder boundaries,
+  so compare fps with `--ssx_native_gpu_timing` off.
 - **Exit criteria:**
   1. **Windows Vulkan:** Locked 120 fps at 1× and ≥100 fps (target 120 fps) at 2× QHD in races.
   2. **macOS Apple Silicon (MoltenVK):** ≥2× frame-rate improvement over `rexgpu-xenos` at 1× (target locked 60+ fps in races) and clean 2× scaling with zero visual regressions vs M3.

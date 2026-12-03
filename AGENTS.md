@@ -25,7 +25,7 @@
 | `src/native_renderer/native_graphics_system.{h,cpp}` | `IGraphicsSystem` implementation for `--ssx_renderer=native` (VulkanPresenter, GPU MMIO `0x7FC80000`, VBlank thread, no Xenos CP) |
 | `src/native_renderer/native_renderer.{h,cpp}` | Native Vulkan D3D9 HLE renderer (lifecycle, host fence timeline, async resource sync, float constant banks, present compute pipeline) |
 | `src/native_renderer/native_renderer_draw.cpp` | Native draw (`DrawIndexed`, `DrawAuto`, `DrawUP`), `ClearF`, and `Resolve` command recording via dynamic rendering; caches the recorded pipeline/descriptor-set/dynamic state per render pass and binds the ring index buffer once per submission |
-| `src/native_renderer/perf_stats.h` | Guest-thread cost accounting for `--ssx_native_perf_stats` (`PerfStage`, `PerfLap`, `PerfScope`; all no-ops behind a cached bool when off) |
+| `src/native_renderer/perf_stats.h` | Guest-thread cost accounting for `--ssx_native_perf_stats` (`PerfStage`, `PassEnd` render-pass end reasons, `PerfLap`, `PerfScope`; all no-ops behind a cached bool when off) |
 | `src/native_renderer/gpu_timer.{h,cpp}` | Per-submission-slot Vulkan timestamp query pools for `--ssx_native_gpu_timing` (`GpuTimer`, `GpuTimerScope`): regions are bracketed outside render passes, results are read without WAIT on completed slots, and the once-per-second report ranks render passes by label (color/depth size+format+MSAA, draws/pass) |
 | `src/native_renderer/state_decoder.{h,cpp}` | `D3DDevice` big-endian shadow-register decoder into `RegisterFile`, host RT format mapping, and `SystemConstants` builder |
 | `src/native_renderer/buffer_manager.{h,cpp}` | Vertex/index/constant upload (`BufferManager`): a persistent static vertex buffer cache and static converted-index-buffer cache (promoted after a buffer is reused on a later frame, invalidated through `PhysicalWriteWatcher`, demoted to the transient path when rewritten often), per-submission transient vertex rings (referenced index range only, de-duplicated) and per-submission UBO / dynamic index rings |
@@ -93,6 +93,8 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_texture_watch`,
   `--ssx_native_texture_stats`, `--ssx_native_texture_fetch_diag`,
   `--ssx_native_vs_patch_test`, `--ssx_native_perf_stats`, `--ssx_native_gpu_timing`,
+  `--ssx_native_pass_merge` (default `true`; fewer render passes, see "Native renderer
+  performance"; `false` = the previous one-pass-per-attachment-set / pass-per-clear behaviour),
   `--ssx_native_shader_cache` (default `true`; persistent shader/pipeline cache + pre-warm),
   `--ssx_native_shader_cache_dir` (default empty = `<cache_root>/native_vulkan`, i.e.
   `Documents/ssx/cache/native_vulkan` on Windows, `~/.local/share/ssx/cache/native_vulkan`
@@ -192,6 +194,11 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
      frame, render passes, textures per draw, vertex/index/constant KiB per frame.
   2. Frame time vs time inside our hooks (draw hooks, clear, resolve, swap, fence waits)
      and µs per draw.
+  2b. `passes/f empty ends/f: targets subset superset sync clear resolve texload rtcreate
+     submit other | merge merged_draws/f no_effect_draws/f clears/f: in_pass deferred folded
+     load_op_clear`: why each render pass ended (`PassEnd`; in races ~44 of ~50 passes end
+     at a resolve copy, which cannot run inside a pass) and what `--ssx_native_pass_merge`
+     saved.
   3. Per-stage µs per draw: `mutex`, `const_sync`, `decode`, `shader`, `rt`, `tex`,
      `samp`, `desc`, `vtx`, `idx`, `cpack`, `cupload`, `pipe`, `begin_rt`, `record`,
      `other` (draw-hook time not charged to a named stage). A fourth line reports vertex
@@ -228,6 +235,24 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `tools\run_ssx_auto.ps1 -Seconds 150 -MenuSeconds 200 -ExtraArgs "--ssx_renderer=native --ssx_present_interval=1 --video_mode_refresh_rate=480 --ssx_native_perf_stats=true --log_file=<out>\run.log"`.
   Compare with `Guest FPS:` lines from a run with the cvar off (the instrumentation
   itself costs a few hundred ns per draw).
+- Render passes (`--ssx_native_pass_merge`, default `true`; init-only): passes are the
+  fixed GPU cost that matters on tile-based GPUs (Apple Silicon / MoltenVK: every pass loads
+  and stores its attachments and is a Metal encoder boundary). With the cvar on:
+  a draw that needs only some of the active pass's attachments (depth test off, or color
+  writes masked) stays in it (`WidenToCurrentPassLocked`; pipeline formats follow the pass's
+  attachments; never when the extra attachment needs an EDRAM sync or the render area would
+  clip); ClearF / resolve clears inside a pass that has the targets are recorded in place,
+  otherwise they are deferred (`PendingClear`) and folded into the next pass on the same
+  targets (`LOAD_OP_CLEAR` when the clear covers the whole attachment, separate depth /
+  stencil load ops, else `vkCmdClearAttachments`); anything else that ends the pass
+  (`EndRenderingLocked`) first begins the clear's own pass, so command order is unchanged;
+  a fold is refused when an EDRAM transfer could read a cleared target's tiles. Depth-test
+  only draws with no color / depth / stencil writes and no `PA_SC_VIZ_QUERY` are skipped
+  (`no_effect`), resolve sources stay in `TRANSFER_SRC` until the next pass, and resolve
+  copy barriers use vertex/fragment/compute stages instead of `ALL_COMMANDS`. Store ops stay
+  `STORE` and loads `LOAD` otherwise (EDRAM aliasing can read any target later). Race
+  (RTX 4070): 57.5 → 50.5 passes/f, 3 → 1 clear-only passes/f, 12 `LOAD_OP_CLEAR`/f; GPU
+  time unchanged on desktop (~3.7 ms).
 - Costs reduced or removed in the draw path (measured with `--ssx_native_perf_stats`):
   the shadow register block is still decoded per draw, but that only costs ~0.1 µs, so it
   was left alone; the wins came from caching per-draw pipeline/descriptor/dynamic state
