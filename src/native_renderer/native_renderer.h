@@ -335,6 +335,8 @@ class NativeRenderer {
   bool active_color_written_ = false;
   bool active_depth_written_ = false;
   VkRect2D render_area_{};
+  // Draws recorded in the active render pass (--ssx_native_gpu_timing pass labels).
+  uint32_t current_pass_draws_ = 0;
 
   // Graphics state recorded since the last vkCmdBeginRendering of a draw pass, so
   // consecutive draws in one pass skip redundant binds / dynamic state.
@@ -429,6 +431,8 @@ class NativeRenderer {
 
   // --ssx_native_perf_stats (cached at Initialize).
   bool perf_on_ = false;
+  // --ssx_native_gpu_timing report window (independent of perf_on_).
+  uint64_t gpu_report_start_ns_ = 0;
   PerfCounters perf_;
   uint64_t perf_window_start_ns_ = 0;
   uint64_t perf_last_submissions_ = 0;

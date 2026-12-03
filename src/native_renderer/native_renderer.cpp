@@ -16,6 +16,7 @@
 #include <rex/memory/utils.h>
 #include <rex/ui/vulkan/util.h>
 
+#include "native_renderer/gpu_timer.h"
 #include "native_renderer/native_graphics_system.h"
 #include "native_renderer/shader_manager.h"
 #include "native_renderer/shader_storage.h"
@@ -220,6 +221,8 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   if (!ExtraVk().Load(vulkan_device_)) {
     return false;
   }
+  // Creates no resources (and logs nothing) when --ssx_native_gpu_timing is off.
+  GpuTiming().Initialize(vulkan_device_, kSubmissionSlotCount);
   uniform_alignment_ =
       std::max<VkDeviceSize>(vulkan_device_->properties().minUniformBufferOffsetAlignment, 16);
 
@@ -580,6 +583,8 @@ void NativeRenderer::Shutdown() {
   if (submission_tracker_) {
     submission_tracker_->AwaitAllSubmissionsCompletion();
   }
+  GpuTiming().CollectAll();
+  GpuTiming().Shutdown();
   if (texture_manager_) {
     texture_manager_->SetPreRecordHook(nullptr);
     texture_manager_->Shutdown();
@@ -655,6 +660,8 @@ bool NativeRenderer::BeginCommandsLocked() {
   SubmissionSlot& slot = slots_[current_slot_];
   if (slot.submission_index > 0) {
     submission_tracker_->AwaitSubmissionCompletion(slot.submission_index);
+    // The fence has completed; read the slot's GPU timestamps without WAIT.
+    GpuTiming().Collect(current_slot_);
   }
   if (dfn.vkResetCommandPool(device, slot.pool, 0) != VK_SUCCESS) {
     REXLOG_ERROR("NativeRenderer: vkResetCommandPool failed");
@@ -691,6 +698,8 @@ bool NativeRenderer::BeginCommandsLocked() {
   active_depth_ = nullptr;
   active_color_written_ = false;
   active_depth_written_ = false;
+  current_pass_draws_ = 0;
+  GpuTiming().BeginSubmission(current_slot_, slot.cmd);
 
   if (!null_images_initialized_) {
     std::array<VkImageMemoryBarrier, 3> barriers{};
@@ -729,7 +738,12 @@ void NativeRenderer::EndRenderingLocked() {
   if (!rendering_active_) {
     return;
   }
-  vulkan_device_->functions().vkCmdEndRendering(slots_[current_slot_].cmd);
+  const VkCommandBuffer cmd = slots_[current_slot_].cmd;
+  vulkan_device_->functions().vkCmdEndRendering(cmd);
+  // GPU timestamp after the pass ends (never inside dynamic rendering, so it
+  // also works on MoltenVK). A pass with no draws is attributed to clears.
+  GpuTiming().End(cmd, current_pass_draws_);
+  current_pass_draws_ = 0;
   rendering_active_ = false;
   active_color_written_ = false;
   active_depth_written_ = false;
@@ -740,6 +754,8 @@ bool NativeRenderer::SubmitLocked() {
     return true;
   }
   EndRenderingLocked();
+  // Write the frame-end timestamp before vkEndCommandBuffer.
+  GpuTiming().EndSubmission();
   const auto& dfn = vulkan_device_->functions();
   SubmissionSlot& slot = slots_[current_slot_];
   cmd_open_ = false;
@@ -748,6 +764,7 @@ bool NativeRenderer::SubmitLocked() {
   active_color_written_ = false;
   active_depth_written_ = false;
   if (dfn.vkEndCommandBuffer(slot.cmd) != VK_SUCCESS) {
+    GpuTiming().AbandonSubmission();
     REXLOG_ERROR("NativeRenderer: vkEndCommandBuffer failed");
     return false;
   }
@@ -756,6 +773,7 @@ bool NativeRenderer::SubmitLocked() {
   const uint64_t submission_index = submission_tracker_->GetCurrentSubmission();
   auto fence_acq = submission_tracker_->AcquireFenceToAdvanceSubmission();
   if (!fence_acq.fence()) {
+    GpuTiming().AbandonSubmission();
     fence_acq.SubmissionFailedOrDropped();
     REXLOG_ERROR("NativeRenderer: failed to acquire a submission fence");
     return false;
@@ -771,6 +789,7 @@ bool NativeRenderer::SubmitLocked() {
     res = dfn.vkQueueSubmit(queue_acq.queue(), 1, &submit_info, fence_acq.fence());
   }
   if (res != VK_SUCCESS) {
+    GpuTiming().AbandonSubmission();
     fence_acq.SubmissionFailedOrDropped();
     REXLOG_ERROR("NativeRenderer: vkQueueSubmit failed ({})", int(res));
     return false;
@@ -878,6 +897,40 @@ bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_writte
     info.pDepthAttachment = &depth_attachment;
     info.pStencilAttachment = &depth_attachment;
   }
+  if (GpuTiming().enabled()) {
+    // Label: color size / format / MSAA, then depth size (only when it differs)
+    // and depth format. The draw count is filled in when the pass ends.
+    std::string pass_label;
+    if (color) {
+      pass_label = fmt::format(
+          "{}x{} {}", color->guest_width, color->guest_height,
+          rex::graphics::xenos::GetColorRenderTargetFormatName(
+              rex::graphics::xenos::ColorRenderTargetFormat(color->key.format)));
+      if (color->samples != VK_SAMPLE_COUNT_1_BIT) {
+        pass_label += fmt::format(" {}x", uint32_t(color->samples));
+      }
+    }
+    if (depth) {
+      if (!pass_label.empty()) {
+        pass_label += " ";
+      }
+      if (!color || depth->guest_width != color->guest_width ||
+          depth->guest_height != color->guest_height) {
+        pass_label += fmt::format("{}x{} ", depth->guest_width, depth->guest_height);
+      }
+      const char* depth_name = rex::graphics::xenos::GetDepthRenderTargetFormatName(
+          rex::graphics::xenos::DepthRenderTargetFormat(depth->key.format));
+      // SDK names are "kD24FS8" / "kD24S8"; use the D3D-style "D24FS8".
+      if (depth_name[0] == 'k' && depth_name[1] >= 'A' && depth_name[1] <= 'Z') {
+        ++depth_name;
+      }
+      pass_label += fmt::format("+{}", depth_name);
+    }
+    // Timestamp before the pass begins; EndRenderingLocked writes the matching
+    // one after vkCmdEndRendering.
+    GpuTiming().Begin(cmd, GpuCategory::kDrawPass, std::move(pass_label));
+  }
+  current_pass_draws_ = 0;
   vulkan_device_->functions().vkCmdBeginRendering(cmd, &info);
   ++perf_.render_passes;
   recorded_ = RecordedDrawState{};
@@ -1330,6 +1383,12 @@ bool NativeRenderer::PresentLocked(
   writes[1].pImageInfo = &dst_info;
   dfn.vkUpdateDescriptorSets(device, uint32_t(writes.size()), writes.data(), 0, nullptr);
 
+  // GPU timestamp around the final composite compute pass (outside any render
+  // pass at this point).
+  const bool gpu_timing = GpuTiming().enabled();
+  if (gpu_timing) {
+    GpuTiming().Begin(cmd, GpuCategory::kPresent, "present");
+  }
   VkImageMemoryBarrier to_general{};
   to_general.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
   to_general.srcAccessMask =
@@ -1374,6 +1433,9 @@ bool NativeRenderer::PresentLocked(
   dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            rex::ui::vulkan::VulkanPresenter::kGuestOutputInternalStageMask, 0, 0,
                            nullptr, 0, nullptr, 1, &to_present);
+  if (gpu_timing) {
+    GpuTiming().End(cmd);
+  }
 
   if (!SubmitLocked()) {
     return false;
@@ -1516,6 +1578,25 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
     perf_last_swap_ns_ = now_ns;
   }
   frame_draws_ = 0;
+  // --ssx_native_gpu_timing reports once per second independently of
+  // --ssx_native_perf_stats. Averages are over collected submissions, so the
+  // few frames still in flight in other slots do not skew the result.
+  if (GpuTiming().enabled()) {
+    const uint64_t gpu_now_ns = PerfNowNs();
+    if (gpu_report_start_ns_ == 0) {
+      gpu_report_start_ns_ = gpu_now_ns;
+    } else if (gpu_now_ns - gpu_report_start_ns_ >= 1000000000ull) {
+      std::string gpu_line;
+      std::string top_passes_line;
+      if (GpuTiming().TakeReport(gpu_line, top_passes_line)) {
+        REXLOG_INFO("{}", gpu_line);
+        if (!top_passes_line.empty()) {
+          REXLOG_INFO("{}", top_passes_line);
+        }
+      }
+      gpu_report_start_ns_ = gpu_now_ns;
+    }
+  }
   if (perf_on_) {
     perf_.stage_ns[size_t(PerfStage::kSwap)].fetch_add(PerfNowNs() - swap_enter_ns,
                                                        std::memory_order_relaxed);

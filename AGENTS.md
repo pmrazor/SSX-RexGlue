@@ -26,6 +26,7 @@
 | `src/native_renderer/native_renderer.{h,cpp}` | Native Vulkan D3D9 HLE renderer (lifecycle, host fence timeline, async resource sync, float constant banks, present compute pipeline) |
 | `src/native_renderer/native_renderer_draw.cpp` | Native draw (`DrawIndexed`, `DrawAuto`, `DrawUP`), `ClearF`, and `Resolve` command recording via dynamic rendering; caches the recorded pipeline/descriptor-set/dynamic state per render pass and binds the ring index buffer once per submission |
 | `src/native_renderer/perf_stats.h` | Guest-thread cost accounting for `--ssx_native_perf_stats` (`PerfStage`, `PerfLap`, `PerfScope`; all no-ops behind a cached bool when off) |
+| `src/native_renderer/gpu_timer.{h,cpp}` | Per-submission-slot Vulkan timestamp query pools for `--ssx_native_gpu_timing` (`GpuTimer`, `GpuTimerScope`): regions are bracketed outside render passes, results are read without WAIT on completed slots, and the once-per-second report ranks render passes by label (color/depth size+format+MSAA, draws/pass) |
 | `src/native_renderer/state_decoder.{h,cpp}` | `D3DDevice` big-endian shadow-register decoder into `RegisterFile`, host RT format mapping, and `SystemConstants` builder |
 | `src/native_renderer/buffer_manager.{h,cpp}` | Vertex/index/constant upload (`BufferManager`): a persistent static vertex buffer cache and static converted-index-buffer cache (promoted after a buffer is reused on a later frame, invalidated through `PhysicalWriteWatcher`, demoted to the transient path when rewritten often), per-submission transient vertex rings (referenced index range only, de-duplicated) and per-submission UBO / dynamic index rings |
 | `src/native_renderer/physical_write_watcher.h` | Shared guest physical-memory write watch (`PhysicalWriteWatcher`): one invalidation callback, 4 KiB page / 256 KiB block write epochs checked lock-free by the texture and buffer caches |
@@ -33,7 +34,7 @@
 | `src/native_renderer/alias_transfer_shaders.h` | Precompiled SPIR-V fullscreen vertex shader and 1x/MSAA color, depth, and stencil-bit fragment shaders for `RenderTargetManager` EDRAM ownership transfers |
 | `src/native_renderer/pipeline_cache.{h,cpp}` | Descriptor set/pipeline layouts, SPIR-V `VkShaderModule` (de-duplicated by SPIR-V hash), `VkSampler`, and graphics `VkPipeline` cache (backed by a `VkPipelineCache`; `StablePipelineKey` run-independent pipeline identity, pre-warmed pipeline map adopted on the first draw-path miss, `GuestCreationStats` guest-thread translation/module/pipeline counters) |
 | `src/native_renderer/shader_storage.{h,cpp}` | Persistent shader/pipeline cache and startup pre-warm (`ShaderStorage`, `--ssx_native_shader_cache`, `--ssx_native_shader_cache_dir`): records translated guest ucode + modification values and created pipelines in `shaders.bin`, saves the `VkPipelineCache` as `pipelines.vkc` (device/driver/UUID-checked), re-translates and re-creates them on worker threads from `InitializeShaderStorage` before the guest starts; atomic saves every 30 s when dirty and at shutdown |
-| `src/native_renderer/vk_extra_functions.h` | Extra device-level Vulkan functions (`vkCmdCopyImage`, `vkCmdBlitImage`, `vkCmdResolveImage`, `vkCmdClearDepthStencilImage`) |
+| `src/native_renderer/vk_extra_functions.h` | Extra device-level Vulkan functions (`vkCmdCopyImage`, `vkCmdBlitImage`, `vkCmdResolveImage`, `vkCmdClearDepthStencilImage`, `vkCmdWriteTimestamp`, `vkGetQueryPoolResults`, pipeline-cache functions) |
 | `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, image cache with physical-memory write-watch invalidation of CPU-written textures (`--ssx_native_texture_watch`, `--ssx_native_texture_stats`, `--ssx_native_texture_fetch_diag`), color and depth resolve copies (incl. EDRAM-alias 2:1 sample downsample blits) with failure breakdown, `--ssx_native_texture_dump` PNG readback test, `--ssx_native_resolve_dump` resolve readback) |
 | `src/native_renderer/shader_manager.{h,cpp}` | Guest VS/PS/VDecl registry, host XDK vfetch/interpolator patcher, `SpirvShaderTranslator` SPIR-V cache, `--ssx_native_shader_test` & `--ssx_native_vs_patch_test` |
 | `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native`, `--ssx_native_vs_patch_test`, and `--ssx_d3d_trace` |
@@ -91,7 +92,7 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--ssx_native_edram_transfers`, `--ssx_native_resolve_dump`,
   `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_texture_watch`,
   `--ssx_native_texture_stats`, `--ssx_native_texture_fetch_diag`,
-  `--ssx_native_vs_patch_test`, `--ssx_native_perf_stats`,
+  `--ssx_native_vs_patch_test`, `--ssx_native_perf_stats`, `--ssx_native_gpu_timing`,
   `--ssx_native_shader_cache` (default `true`; persistent shader/pipeline cache + pre-warm),
   `--ssx_native_shader_cache_dir` (default empty = `<cache_root>/native_vulkan`, i.e.
   `Documents/ssx/cache/native_vulkan` on Windows, `~/.local/share/ssx/cache/native_vulkan`
@@ -204,6 +205,24 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `NativeRenderer hitch:` line, and shutdown logs `NativeRenderer creation summary` (run
   totals, worst frame, frames > 20 ms). The pre-warm logs `ShaderStorage: pre-warm done ...`.
   Cold vs warm cache comparison: delete the cache directory, run, then run again.
+- GPU-bound frames are diagnosed with `--ssx_native_gpu_timing` (default `false`), which
+  works with or without `--ssx_native_perf_stats` and creates no query pools when off. Each
+  of the four submission slots owns a generous timestamp `VkQueryPool`; the pool is reset at
+  the start of the slot's command buffer and read with `vkGetQueryPoolResults` (no
+  `WAIT`) once the slot's fence has completed. To support MoltenVK / Apple Silicon, which
+  only allows timestamps at Metal encoder boundaries, every region is bracketed with two
+  timestamps written **outside** render passes (before `vkCmdBeginRendering`, after
+  `vkCmdEndRendering`, and around compute / copy / blit work). Regions are draw render
+  passes (whole pass span; labeled with color size/format/MSAA, depth size/format and the
+  draw count), clear-only passes, resolves (`texture_manager` copies/blits/downsample
+  blits), EDRAM alias transfers (`render_target_manager` transfer draws and copy-image fast
+  path), texture loads (`texture_manager` untile compute), and the present composite.
+  Once per second it logs
+  `NativeRenderer gpu: frame=X ms passes=X (N) resolves=X (N) transfers=X (N) texload=X (N) present=X other=X bracketed=X`
+  where `frame` is the first-to-last timestamp span of the whole command buffer and `other`
+  is the unbracketed remainder, plus a second line with the top 8 pass labels by GPU
+  ms/frame (`n/f`, `draws/pass`). Averages are per collected submission, so the few frames
+  still in other slots do not skew the window.
 - Measurement recipe (automated run; the helicopter interior at ~55-90 s settles at
   ~150-170 draws/frame, the race after ~90 s at ~1000+):
   `tools\run_ssx_auto.ps1 -Seconds 150 -MenuSeconds 200 -ExtraArgs "--ssx_renderer=native --ssx_present_interval=1 --video_mode_refresh_rate=480 --ssx_native_perf_stats=true --log_file=<out>\run.log"`.

@@ -20,6 +20,7 @@ set(SSX_SOURCES
     src/native_renderer/native_graphics_system.cpp
     src/native_renderer/native_renderer.cpp
     src/native_renderer/native_renderer_draw.cpp
+    src/native_renderer/gpu_timer.cpp
     src/native_renderer/state_decoder.cpp
     src/native_renderer/buffer_manager.cpp
     src/native_renderer/render_target_manager.cpp

@@ -191,6 +191,12 @@ EDRAM/render-target begin, Vulkan command recording, mutex wait, clears, resolve
 fence waits, plus guest-thread shader translations / shader modules / pipeline creations
 with their ms, pre-warm hits and the worst frame time of each second; off by default, every
 accumulator is behind a cached bool so the measured build is unaffected when it is off),
+`--ssx_native_gpu_timing` (with `--ssx_renderer=native`, logs once per second a per-category
+GPU-time breakdown from Vulkan timestamp query pools: whole-submission span, draw/clear render
+passes, resolves, EDRAM alias transfers, texture-load compute, present and unbracketed
+`other`, plus the top 8 pass labels by GPU ms/frame with size/format/MSAA/depth format and
+draws per pass; timestamps are written outside render passes, so it also works on MoltenVK /
+Apple Silicon; off by default and creates no query pools when off),
 `--ssx_native_vs_patch_test` (with `--ssx_renderer=xenos`, verifies byte-for-byte
 parity between the host vertex-fetch/interpolator patcher and guest `d3d9.lib` across
 all draws, reporting match/mismatch counts at shutdown and in `ssx_d3d_trace.txt`),

@@ -1,6 +1,7 @@
 // ssx - Native Vulkan texture manager (Milestone M1 part B).
 
 #include "native_renderer/texture_manager.h"
+#include "native_renderer/gpu_timer.h"
 #include "native_renderer/vk_extra_functions.h"
 
 #include <algorithm>
@@ -2328,6 +2329,11 @@ bool TextureManager::RecordUploadCommands(TextureEntry& entry, VkCommandBuffer c
   scratch_acquire.buffer = scratch_buffer_;
   scratch_acquire.offset = 0;
   scratch_acquire.size = host_buffer_size;
+  // Untiling compute + copy to the texture image. The destructor writes the
+  // second timestamp after the transition to SHADER_READ_ONLY; no render pass
+  // is active in the renderer's command buffer here (only `cmd` matches the
+  // current submission slot when the upload was requested from a draw).
+  GpuTimerScope gpu_scope(cmd, GpuCategory::kTextureLoad, "texload");
   dfn.vkCmdPipelineBarrier(
       cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &scratch_acquire, 0, nullptr);

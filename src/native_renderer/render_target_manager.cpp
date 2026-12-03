@@ -10,6 +10,7 @@
 #include <rex/ui/vulkan/util.h>
 
 #include "native_renderer/alias_transfer_shaders.h"
+#include "native_renderer/gpu_timer.h"
 #include "native_renderer/state_decoder.h"
 #include "native_renderer/vk_extra_functions.h"
 
@@ -826,6 +827,10 @@ bool RenderTargetManager::ExecuteTransfer(RenderTarget& src, RenderTarget& dst,
   if (host_rect_count == 0) {
     return true;
   }
+
+  // EDRAM alias transfer (copy-image fast path or the transfer-draw render
+  // pass). The caller has already ended any draw pass.
+  GpuTimerScope gpu_scope(cmd, GpuCategory::kTransfer, "edram");
 
   // Fast path: 1x -> 1x same-base same-VkFormat color copy with identical guest/host scale.
   if (!src.key.is_depth && !dst.key.is_depth && src.samples == VK_SAMPLE_COUNT_1_BIT &&

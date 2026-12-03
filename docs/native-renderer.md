@@ -507,6 +507,15 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
   a fetch-constant texture resolve cache, and a sequence-counter shortcut for the EDRAM
   `NeedsSync` scan. The hook cost is below the ~8 µs/draw budget, so recording Vulkan
   commands on a worker thread is not required at 1× on this hardware.
+- **GPU-bound diagnosis (`--ssx_native_gpu_timing`, default `false`):** per-submission-slot
+  timestamp `VkQueryPool`s measure draw/clear render passes (with a
+  size/format/MSAA/depth+draws label for ranking), resolves, EDRAM alias transfers,
+  texture-load compute and the present composite, plus the whole command-buffer span so
+  unbracketed time is visible. Timestamps are written outside render passes (before
+  `vkCmdBeginRendering` / after `vkCmdEndRendering`, around compute / copy / blit), which is
+  required for MoltenVK on Apple Silicon; results are read with `vkGetQueryPoolResults`
+  without `WAIT` only after the slot's fence has completed. The once-per-second report is
+  independent of `--ssx_native_perf_stats`; when the cvar is off no query pools exist.
 - **Exit criteria:**
   1. **Windows Vulkan:** Locked 120 fps at 1× and ≥100 fps (target 120 fps) at 2× QHD in races.
   2. **macOS Apple Silicon (MoltenVK):** ≥2× frame-rate improvement over `rexgpu-xenos` at 1× (target locked 60+ fps in races) and clean 2× scaling with zero visual regressions vs M3.

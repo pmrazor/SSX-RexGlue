@@ -24,6 +24,7 @@
 #include <rex/math.h>
 #include <rex/memory/utils.h>
 
+#include "native_renderer/gpu_timer.h"
 #include "native_renderer/native_graphics_system.h"
 #include "native_renderer/native_renderer.h"
 
@@ -1445,6 +1446,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   } else {
     dfn.vkCmdDraw(cmd, conv.host_index_count, 1, 0, 0);
   }
+  ++current_pass_draws_;
   lap.Mark(PerfStage::kRecord);
 
   if (log_draw) {
@@ -1758,7 +1760,16 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
         req.guest_height = uint32_t(gy2 - gy1);
         req.guest_dst_x = dx;
         req.guest_dst_y = dy;
+        // GPU timestamp around the resolve copy / blit (the command buffer has
+        // no active render pass here).
+        const bool gpu_timing = GpuTiming().enabled();
+        if (gpu_timing) {
+          GpuTiming().Begin(cmd, GpuCategory::kResolve, "resolve");
+        }
         const bool ok = texture_manager_->RecordResolveCopy(req, cmd, open_submission_);
+        if (gpu_timing) {
+          GpuTiming().End(cmd);
+        }
         render_target_manager_->TransitionToAttachment(*copy_src, cmd);
         if (!ok) {
           ++stats_.resolves_failed;
