@@ -208,10 +208,13 @@ init-only, and the first three render wrong images on purpose):
 `--ssx_native_debug_tiny_viewport` (1x1 scissor on every draw: pixel work vanishes, vertex
 shading and binning remain), `--ssx_native_debug_null_ps` (every guest pixel shader is replaced
 by the depth-only fragment shader: no color writes, no pixel textures, no alpha test),
-`--ssx_native_spirv_relax=MASK` (rewrites translated guest SPIR-V before
+`--ssx_native_spirv_relax=MASK` (not a diagnostic-only switch: default `-1` = `1` on MoltenVK,
+`0` elsewhere; rewrites translated guest SPIR-V before
 `vkCreateShaderModule`: `1` drops `NoContraction` decorations, which SPIRV-Cross / MoltenVK turn
-into calls to `[[clang::optnone]]` `spvFAdd` / `spvFMul` helpers, `2` drops the
-`SignedZeroInfNanPreserve` execution mode so MoltenVK compiles with fast math, `4` drops
+into calls to `[[clang::optnone]]` `spvFAdd` / `spvFMul` helpers and made M1 Pro races
+GPU-bound at ~27 fps (~88 fps with `1`), `2` drops the
+`SignedZeroInfNanPreserve` execution mode so MoltenVK compiles with fast math (corrupts some
+textures on macOS, as does `MVK_CONFIG_FAST_MATH_ENABLED=1`), `4` drops
 `DenormFlushToZero` / `RoundingModeRTE`, `8` drops `Invariant`; may change rounding / NaN
 results), `--ssx_native_spirv_dump=<dir>` (writes every translation the renderer uses as
 `<vs|ps>_<ucode hash>_<modification>.spv` plus `<vs|ps>_<ucode hash>.ucode.txt`; convert with

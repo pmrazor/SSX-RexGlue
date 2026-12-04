@@ -17,14 +17,16 @@
 #include "native_renderer/vk_extra_functions.h"
 
 REXCVAR_DEFINE_INT32(
-    ssx_native_spirv_relax, 0, "SSX",
-    "Native renderer diagnostic (MoltenVK A/B): bit mask of SPIR-V rewrites applied to translated "
-    "guest shaders before vkCreateShaderModule. 1 = drop NoContraction decorations (SPIRV-Cross "
-    "turns every such add/mul into a call to a [[clang::optnone]] spvFAdd/spvFMul helper), "
-    "2 = drop the SignedZeroInfNanPreserve execution mode (MoltenVK then compiles with fast "
-    "math), 4 = drop DenormFlushToZero / RoundingModeRTE execution modes, 8 = drop Invariant "
-    "decorations. 0 = off. May change rounding / NaN behaviour.")
-    .range(0, 15)
+    ssx_native_spirv_relax, -1, "SSX",
+    "Bit mask of SPIR-V rewrites applied to translated guest shaders before "
+    "vkCreateShaderModule. 1 = drop NoContraction decorations (SPIRV-Cross turns every such "
+    "add/mul into a call to a [[clang::optnone]] spvFAdd/spvFMul helper, which made races "
+    "GPU-bound on Apple Silicon: 27 -> 88 fps on an M1 Pro), 2 = drop the "
+    "SignedZeroInfNanPreserve execution mode (MoltenVK then compiles with fast math; broke "
+    "some textures on macOS), 4 = drop DenormFlushToZero / RoundingModeRTE execution modes, "
+    "8 = drop Invariant decorations. 0 = off. -1 (default) = 1 on MoltenVK, 0 elsewhere. "
+    "May change rounding / NaN behaviour.")
+    .range(-1, 15)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace ssx::native {
@@ -73,9 +75,14 @@ std::vector<uint32_t> RelaxSpirv(std::span<const uint32_t> in, uint32_t mask) {
 
 VkShaderModule PipelineCache::CreateGuestShaderModule(const rex::ui::vulkan::VulkanDevice* device,
                                                       std::span<const uint32_t> spirv) {
-  static const uint32_t relax_mask = [] {
-    const uint32_t mask = uint32_t(REXCVAR_GET(ssx_native_spirv_relax));
-    if (mask) {
+  static const uint32_t relax_mask = [device] {
+    const int32_t requested = REXCVAR_GET(ssx_native_spirv_relax);
+    const bool moltenvk = device && device->properties().driverID == VK_DRIVER_ID_MOLTENVK;
+    const uint32_t mask = requested >= 0 ? uint32_t(requested) : (moltenvk ? 1u : 0u);
+    if (requested < 0 && mask) {
+      REXLOG_INFO("PipelineCache: MoltenVK: dropping NoContraction from guest shaders "
+                  "(--ssx_native_spirv_relax=1 by default; set 0 to keep it)");
+    } else if (mask) {
       REXLOG_WARN("PipelineCache: --ssx_native_spirv_relax={}: guest shader SPIR-V rewritten "
                   "(1 NoContraction, 2 SignedZeroInfNanPreserve, 4 denorm/RTE, 8 Invariant)",
                   mask);

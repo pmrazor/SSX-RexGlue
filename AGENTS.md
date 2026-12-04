@@ -99,7 +99,9 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   (1x1 scissor, `native_renderer_draw.cpp`), `--ssx_native_debug_null_ps` (depth-only PS for all
   draws, `ShaderManager`), `--ssx_native_spirv_relax=MASK` (SPIR-V rewrite in
   `PipelineCache::CreateGuestShaderModule`: 1 NoContraction, 2 SignedZeroInfNanPreserve,
-  4 DenormFlushToZero/RoundingModeRTE, 8 Invariant), `--ssx_native_spirv_dump=<dir>`
+  4 DenormFlushToZero/RoundingModeRTE, 8 Invariant; default `-1` = 1 on MoltenVK (driverID),
+  0 elsewhere: NoContraction became `[[clang::optnone]]` helper calls in MSL and cut M1 Pro
+  races from ~88 to ~27 fps; mask 2 / fast math corrupts textures on macOS), `--ssx_native_spirv_dump=<dir>`
   (translated SPIR-V + ucode disassembly, `ShaderManager`),
   `--ssx_native_shader_cache` (default `true`; persistent shader/pipeline cache + pre-warm),
   `--ssx_native_shader_cache_dir` (default empty = `<cache_root>/native_vulkan`, i.e.

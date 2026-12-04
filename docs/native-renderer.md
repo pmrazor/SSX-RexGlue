@@ -516,6 +516,16 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
   required for MoltenVK on Apple Silicon; results are read with `vkGetQueryPoolResults`
   without `WAIT` only after the slot's fence has completed. The once-per-second report is
   independent of `--ssx_native_perf_stats`; when the cvar is off no query pools exist.
+- **macOS shader cost (`--ssx_native_spirv_relax`, default `1` on MoltenVK):** the real cause
+  of the GPU-bound Mac races below. The SDK translator marks every ALU add/mul
+  `NoContraction`; SPIRV-Cross (inside MoltenVK) turns each into a call to a
+  `[[clang::optnone]]` `spvFAdd` / `spvFMul` helper (~27k calls across the race's shaders, ~450
+  in one HDR pixel shader), which Apple's compiler cannot inline. Dropping the decoration
+  (mask 1) took an M1 Pro race from ~27 fps (37.6 ms frame, 25.9 ms fence wait) to ~88 fps
+  (11.5 ms frame, 0.9 ms fence wait), so Mac races are CPU-bound now. Also dropping
+  `SignedZeroInfNanPreserve` (mask 2) or forcing `MVK_CONFIG_FAST_MATH_ENABLED=1` gains nothing
+  more and corrupts some textures (purple), so only mask 1 is applied by default. The other
+  drivers keep the exact translation (mask 0) since NVIDIA is not GPU-bound here.
 - **macOS render-pass overhead (`--ssx_native_pass_merge`, default `true`):** an M1 Pro race
   ran at ~25-27 fps with a 33-39 ms GPU frame (`--ssx_native_gpu_timing`): render passes
   25-30 ms over 44-75 passes/frame, resolves 1.8-2.2 ms (46/f), EDRAM transfers 2.1-2.5 ms
